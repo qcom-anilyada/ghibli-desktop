@@ -529,6 +529,7 @@ def run():
             if s != self.size:
                 self.size = s
                 self.place()
+            self.keep_on_top()         # in case a stacking-changed signal was missed
             return True
 
         def keep_on_top(self):
@@ -541,6 +542,13 @@ def run():
                       if w.get_window_type() == Wnck.WindowType.DOCK and w.get_xid() != me]
             if me in stack and any(stack.index(p) > stack.index(me) for p in panels if p in stack):
                 dbg('raise above panel')
+                # Marco ignores restack requests from a window whose user time is older than the
+                # focused window's, and the dock never takes focus: stamp it with "now" first,
+                # otherwise mate-panel stays on top and hides the icons
+                try:
+                    gw.set_user_time(GdkX11.x11_get_server_time(gw))
+                except Exception:
+                    pass
                 gw.raise_()
 
         def slot_at(self, x):
