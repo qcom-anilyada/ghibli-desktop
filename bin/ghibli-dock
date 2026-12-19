@@ -159,6 +159,8 @@ def run():
     REV_START = 0.75        # restore begins with the lamp tip already out of the icon (1.0 = hidden for ~0.2 s)
     SETTLE_S = 0.8          # after a window maps/restores, wait this long before trusting its pixels
     STALE_S = 3.0           # an animation older than this is assumed stuck and torn down
+    INTENT_S = 1.5          # for this long after we (un)minimise a window, trust what we asked for over
+                            # Wnck's cached state, which lags behind on slow/remote X connections
     DEBUG = bool(os.environ.get('GHIBLI_DOCK_DEBUG'))
 
     def dbg(*a):
@@ -180,6 +182,11 @@ def run():
             return tuple(int(s[i:i + 2], 16) / 255 for i in (0, 2, 4))
         except ValueError:
             return (0.18, 0.204, 0.251)
+
+    def have_schema(sid):
+        """Gio.Settings aborts the whole process on a missing schema, so look first."""
+        src = Gio.SettingsSchemaSource.get_default()
+        return src is not None and src.lookup(sid, True) is not None
 
     class AppIndex:
         """desktop files -> lookup tables used to put each window under the right icon."""
@@ -213,8 +220,8 @@ def run():
     class Genie:
         """Magic-lamp animation drawn without a compositor: a shaped override-redirect window whose
         rows are bands of a server-side snapshot, bent and slid into the dock icon."""
-        def __init__(self, dock, surf, rect, target, reverse, done=None):
-            self.dock, self.surf, self.reverse, self.done = dock, surf, reverse, done
+        def __init__(self, dock, surf, rect, target, reverse, done=None, xid=None):
+            self.dock, self.surf, self.reverse, self.done, self.xid = dock, surf, reverse, done, xid
             self.over = False
             self.X, self.Y, self.W, self.H = rect
             self.cx, self.ty = target
@@ -308,6 +315,11 @@ def run():
                 d, self.done = self.done, None
                 d()
 
+        def cancel(self):
+            """Stop now, without running the completion (a restore that the user clicked away)."""
+            self.done = None
+            self.finish()
+
         def finish(self):
             if self.over:
                 return False
@@ -330,9 +342,25 @@ def run():
             self.snaps = {}            # xid -> (surface, (x, y, w, h), time)
             self.settle = {}           # xid -> monotonic time before which its pixels aren't trusted
             self.anims, self.hover, self.press = set(), -1, None
+            self.intent = {}           # xid -> ('min' | 'shown', monotonic time) of our last request
+            self.last_click = None     # (slot, X time) of the last left click
+            self.dclick_ms = min(max(Gtk.Settings.get_default().get_property('gtk-double-click-time'), 250), 500)
+            self.parent_xid = None     # mate-panel window we are stacked above (WM_TRANSIENT_FOR)
+            self.placed = None
             self.drag = False
             self.bg = None
+            self.h = 40
+            try:                       # bar height: read once, then follow changes (no subprocess per rebuild)
+                if not have_schema('org.mate.panel.toplevel'):
+                    raise LookupError
+                self.tops = Gio.Settings.new_with_path('org.mate.panel.toplevel',
+                                                       '/org/mate/panel/toplevels/bottom/')
+                self.tops.connect('changed::size', lambda *_: self.place())
+            except Exception:
+                self.tops = None
             try:
+                if not have_schema('org.mate.panel.toplevel.background'):
+                    raise LookupError
                 self.bgs = Gio.Settings.new_with_path('org.mate.panel.toplevel.background',
                                                       '/org/mate/panel/toplevels/bottom/background/')
                 self.bgs.connect('changed', lambda *_: self.load_bg())
@@ -365,7 +393,7 @@ def run():
                              Gdk.DragAction.COPY | Gdk.DragAction.LINK)
             da.connect('drag-data-received', self.on_drop)
             w.add(da)
-            w.connect('map-event', lambda *_: [GLib.timeout_add(ms, self.place) for ms in (200, 900)] and False)
+            w.connect('map-event', lambda *_: [GLib.timeout_add(ms, lambda: self.place(True)) for ms in (200, 900)] and False)
 
             self.scr = Wnck.Screen.get_default()
             self.scr.force_update()
@@ -508,20 +536,23 @@ def run():
 
         def bar_h(self):
             try:
-                return int(subprocess.run(['dconf', 'read', '/org/mate/panel/toplevels/bottom/size'],
-                                          capture_output=True, text=True).stdout.strip() or 40)
-            except ValueError:
+                return self.tops.get_int('size') or 40
+            except Exception:
                 return 40
 
-        def place(self):
+        def place(self, force=False):
+            """Centre the dock on the bottom bar. Only touches the window when something changed:
+            every move/resize is a round trip to the WM and can flash the dock."""
             W, H = self.size
             self.h = self.bar_h()
             w = max(SLOT, self.width())
             self.pos = ((W - w) // 2, H - self.h)
-            self.win.set_size_request(w, self.h)
-            self.win.resize(w, self.h)
-            self.win.move(*self.pos)
-            dbg('place', self.pos, w, self.h, 'entries', len(self.entries))
+            if force or self.placed != (self.pos, w, self.h):
+                self.placed = (self.pos, w, self.h)
+                self.win.set_size_request(w, self.h)
+                self.win.resize(w, self.h)
+                self.win.move(*self.pos)
+                dbg('place', self.pos, w, self.h, 'entries', len(self.entries))
             return False
 
         def check_screen(self):
@@ -532,23 +563,54 @@ def run():
             self.keep_on_top()         # in case a stacking-changed signal was missed
             return True
 
+        def server_time(self):
+            """A fresh X server timestamp. Marco refuses activation requests whose timestamp is older
+            than the last user activity it saw, so requests made after an animation must not reuse
+            the (by then stale) click time."""
+            gw = self.win.get_window()
+            try:
+                return GdkX11.x11_get_server_time(gw)
+            except Exception:
+                return Gtk.get_current_event_time()
+
         def keep_on_top(self):
+            """Stay above the bottom mate-panel. Marking the dock as transient for the panel makes
+            Marco itself keep it above the panel on every restack, so the icons never get hidden,
+            not even for a moment. Raising ourselves is only the fallback."""
             gw = self.win.get_window()
             if not gw:
                 return
-            stack = [w.get_xid() for w in self.scr.get_windows_stacked()]
             me = gw.get_xid()
-            panels = [w.get_xid() for w in self.scr.get_windows_stacked()
-                      if w.get_window_type() == Wnck.WindowType.DOCK and w.get_xid() != me]
-            if me in stack and any(stack.index(p) > stack.index(me) for p in panels if p in stack):
+            stacked = self.scr.get_windows_stacked()
+            panels = [w for w in stacked if w.get_window_type() == Wnck.WindowType.DOCK
+                      and w.get_xid() != me and w.get_pid() != os.getpid()]
+            x0, y0 = self.pos
+            under = [w for w in panels
+                     if (lambda g: g[0] < x0 + self.width() and g[0] + g[2] > x0
+                         and g[1] < y0 + self.h and g[1] + g[3] > y0)(w.get_geometry())]
+            parent = under[0].get_xid() if under else None
+            if parent != self.parent_xid:
+                try:
+                    disp = Gdk.Display.get_default()
+                    disp.error_trap_push()
+                    if parent:
+                        gw.set_transient_for(GdkX11.X11Window.foreign_new_for_display(disp, parent))
+                    else:
+                        Gdk.property_delete(gw, Gdk.Atom.intern('WM_TRANSIENT_FOR', False))
+                    disp.flush()
+                    if disp.error_trap_pop():
+                        parent = None
+                except Exception as ex:
+                    dbg('transient failed', ex)
+                    parent = None
+                dbg('transient for', parent and hex(parent))
+                self.parent_xid = parent
+            stack = [w.get_xid() for w in stacked]
+            if me in stack and any(stack.index(p.get_xid()) > stack.index(me) for p in under):
                 dbg('raise above panel')
                 # Marco ignores restack requests from a window whose user time is older than the
-                # focused window's, and the dock never takes focus: stamp it with "now" first,
-                # otherwise mate-panel stays on top and hides the icons
-                try:
-                    gw.set_user_time(GdkX11.x11_get_server_time(gw))
-                except Exception:
-                    pass
+                # focused window's, and the dock never takes focus: stamp it with "now" first
+                gw.set_user_time(self.server_time())
                 gw.raise_()
 
         def slot_at(self, x):
@@ -691,6 +753,12 @@ def run():
                 return True
             e = self.entries[i]
             if ev.button == 1 and press and press[0] == i:
+                # a double-click (or a bouncy button) is one click, not "restore, then undo it"
+                last = self.last_click
+                if last and last[0] == i and 0 <= ev.time - last[1] < self.dclick_ms:
+                    dbg('double click ignored', ev.time - last[1])
+                    return True
+                self.last_click = (i, ev.time)
                 self.click(e, ev.time)
             elif ev.button == 2:
                 self.launch(e, ev.time)
@@ -743,13 +811,29 @@ def run():
             self.area.queue_draw()
             return any(e.launch_until > time.monotonic() for e in self.entries)
 
-        def bring(self, win, ts):
+        # What we last asked for wins over Wnck's cached state for INTENT_S: on a slow X link the
+        # state (and the active window) can lag by a few hundred ms, and a click in that gap used to
+        # repeat the previous action instead of toggling.
+        def recent(self, win):
+            it = self.intent.get(win.get_xid())
+            return it[0] if it and time.monotonic() - it[1] < INTENT_S else None
+
+        def is_min(self, win):
+            r = self.recent(win)
+            return (r == 'min') if r else win.is_minimized()
+
+        def genie_for(self, win):
+            return next((g for g in self.anims if g.xid == win.get_xid() and not g.over), None)
+
+        def bring(self, win, ts=None):
+            ts = self.server_time()
             ws = win.get_workspace()
             if ws is not None and ws != self.scr.get_active_workspace():
                 ws.activate(ts)
-            if win.is_minimized():
-                self.restore(win, ts)
+            if self.is_min(win):
+                self.restore(win)
             else:
+                self.intent[win.get_xid()] = ('shown', time.monotonic())
                 win.activate(ts)
 
         def click(self, e, ts):
@@ -758,37 +842,53 @@ def run():
                 self.launch(e, ts)
                 return
             active = self.scr.get_active_window()
-            dbg('click', e.key, [(w.get_xid(), w.is_minimized()) for w in wins], 'active', active and active.get_xid())
+            dbg('click', e.key, [(w.get_xid(), w.is_minimized(), self.recent(w)) for w in wins],
+                'active', active and active.get_xid())
             if len(wins) == 1:
                 win = wins[0]
-                if win == active and not win.is_minimized():
+                g = self.genie_for(win)
+                if g is not None and g.reverse:
+                    # clicked again while it is still coming out of the lamp: put it back
+                    dbg('restore cancelled')
+                    g.cancel()
+                    self.intent[win.get_xid()] = ('min', time.monotonic())
+                    return
+                if not self.is_min(win) and (win == active or self.recent(win) == 'shown'):
                     self.minimize(win)
                 else:
-                    self.bring(win, ts)
+                    self.bring(win)
                 return
-            if active in wins and not active.is_minimized():
-                self.bring(wins[(wins.index(active) + 1) % len(wins)], ts)
+            if active in wins and not self.is_min(active):
+                self.bring(wins[(wins.index(active) + 1) % len(wins)])
                 return
             stacked = [w for w in self.scr.get_windows_stacked() if w in wins]
-            visible = [w for w in stacked if not w.is_minimized()]
-            self.bring((visible or stacked)[-1], ts)
+            visible = [w for w in stacked if not self.is_min(w)]
+            self.bring((visible or stacked)[-1])
 
         def minimize(self, win):
             self.snap(win)
+            self.intent[win.get_xid()] = ('min', time.monotonic())
             win.minimize()
 
-        def restore(self, win, ts):
-            s = self.snaps.get(win.get_xid())
-            dbg('restore', win.get_xid(), 'snap', s and s[1], 'anims', len(self.anims))
+        def restore(self, win, ts=None):
+            xid = win.get_xid()
+            self.intent[xid] = ('shown', time.monotonic())
+            g = self.genie_for(win)
+            if g is not None:
+                g.cancel()                 # a minimise animation still running: reverse it instead
+            s = self.snaps.get(xid)
+            dbg('restore', xid, 'snap', s and s[1], 'anims', len(self.anims))
+
+            def show():
+                self.settle[xid] = time.monotonic() + SETTLE_S
+                self.intent[xid] = ('shown', time.monotonic())
+                t = self.server_time()     # fresh: the click time is stale after the animation
+                win.unminimize(t)
+                win.activate(t)
             if s and self.live_anims() < 2:
-                def done():
-                    self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
-                    win.unminimize(ts)
-                    win.activate(ts)
-                self.anims.add(Genie(self, s[0], s[1], self.icon_target(self.entry_of(win)), True, done))
+                self.anims.add(Genie(self, s[0], s[1], self.icon_target(self.entry_of(win)), True, show, xid))
             else:
-                win.unminimize(ts)
-                win.activate(ts)
+                show()
 
         def entry_of(self, win):
             return next((e for e in self.entries if win in e.windows), None)
@@ -921,8 +1021,9 @@ def run():
             dbg('state', win.get_xid(), 'changed', int(changed), 'new', int(new))
             if changed & Wnck.WindowState.MINIMIZED and new & Wnck.WindowState.MINIMIZED:
                 s = self.snaps.get(win.get_xid())
-                if s and self.live_anims() < 2:
-                    self.anims.add(Genie(self, s[0], s[1], self.icon_target(self.entry_of(win)), False))
+                if s and self.live_anims() < 2 and self.genie_for(win) is None:
+                    self.anims.add(Genie(self, s[0], s[1], self.icon_target(self.entry_of(win)), False,
+                                         None, win.get_xid()))
             elif changed & Wnck.WindowState.MINIMIZED:
                 # restored (by us or anything else): its pixels need a moment before we trust them
                 self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
