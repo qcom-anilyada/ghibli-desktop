@@ -8,7 +8,8 @@
 
 In the dock:
   left click     open the app / bring its window up / minimise it if it is already in front
-                 (several windows: cycles through them)
+                 (several windows: shows their previews, click one to bring it up)
+  hover an icon  previews of its open windows: click to bring one up, × or middle click closes it
   middle click   new window
   right click    window list, New window, Keep in dock / Remove from dock, Close all
   drag an icon   reorder;  drop an app from the menu onto the dock to pin it
@@ -145,9 +146,10 @@ def run():
     import math, signal, importlib.util
     import cairo
     import gi
-    for ns, v in (('Gtk', '3.0'), ('Gdk', '3.0'), ('GdkX11', '3.0'), ('Wnck', '3.0')):
+    for ns, v in (('Gtk', '3.0'), ('Gdk', '3.0'), ('GdkX11', '3.0'), ('Wnck', '3.0'),
+                  ('Pango', '1.0'), ('PangoCairo', '1.0')):
         gi.require_version(ns, v)
-    from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gtk, Wnck
+    from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gtk, Pango, PangoCairo, Wnck
 
     spec = importlib.util.spec_from_file_location('ghibli_layout', os.path.join(HOME, '.local/share/ghibli/layout.py'))
     layout = importlib.util.module_from_spec(spec)
@@ -161,6 +163,9 @@ def run():
     STALE_S = 3.0           # an animation older than this is assumed stuck and torn down
     INTENT_S = 1.5          # for this long after we (un)minimise a window, trust what we asked for over
                             # Wnck's cached state, which lags behind on slow/remote X connections
+    PREVIEW_MS = 450        # hover this long over an icon before its window previews open
+    PREVIEW_HIDE_MS = 300   # grace period to move the pointer between the icon and the previews
+    THUMB_EVERY = 4.0       # refresh the focused window's preview from its snapshot at most this often
     DEBUG = bool(os.environ.get('GHIBLI_DOCK_DEBUG'))
 
     def dbg(*a):
@@ -332,6 +337,262 @@ def run():
                 pass
             return False
 
+    class Preview:
+        """Window previews above an icon. A plain override-redirect popup (no compositor, so no
+        transparency): one cell per window with its title and a thumbnail the dock took while the
+        window was visible. Click brings the window up, × (or a middle click) closes it."""
+        PAD, GAP, TITLE, R = 7, 4, 22, 9
+        BG, LINE, RED = (0.231, 0.259, 0.322), (0.298, 0.337, 0.416), (0.749, 0.380, 0.416)
+
+        def __init__(self, dock):
+            self.dock, self.entry, self.cells, self.rect = dock, None, [], None
+            self.shown, self.hot, self.on_x, self.press = False, -1, False, None
+            self.poll_t, self.out_since, self.sticky = None, None, None
+            w = self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+            w.set_app_paintable(True)
+            da = self.area = Gtk.DrawingArea()
+            da.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
+                          Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK |
+                          Gdk.EventMask.LEAVE_NOTIFY_MASK)
+            da.connect('draw', self.draw)
+            da.connect('motion-notify-event', self.on_motion)
+            da.connect('button-press-event', self.on_press)
+            da.connect('button-release-event', self.on_release)
+            da.connect('enter-notify-event', lambda *_: self.dock.cancel_hide() or False)
+            da.connect('leave-notify-event', self.on_leave)
+            w.add(da)
+            da.show()
+
+        def thumb_box(self, n):
+            """Thumbnail box size, shrunk when there are too many windows to fit across the screen."""
+            tw, th = self.dock.tsize
+            sw = self.dock.size[0] - 16
+            per = (sw - 2 * self.PAD) // max(1, n) - self.GAP - 2 * self.PAD
+            if per < tw:
+                f = max(0.45, per / tw)
+                tw, th = int(tw * f), int(th * f)
+            return tw, th
+
+        def show(self, e):
+            d = self.dock
+            wins = list(e.windows)
+            if not wins:
+                self.hide()
+                return
+            for win in wins:                 # before we (re)appear: the popup must not be in the picture
+                d.capture(win)
+            tw, th = self.thumb_box(len(wins))
+            cw, ch = tw + 2 * self.PAD, self.TITLE + th + 2 * self.PAD
+            W = len(wins) * cw + (len(wins) - 1) * self.GAP + 2 * self.PAD
+            H = ch + 2 * self.PAD
+            cx = d.icon_target(e)[0]
+            x = max(8, min(d.size[0] - W - 8, cx - W // 2))
+            y = max(0, d.pos[1] - H - 4)
+            self.entry, self.tw, self.th, self.cw, self.ch = e, tw, th, cw, ch
+            self.cells = [(win, self.PAD + i * (cw + self.GAP), self.PAD) for i, win in enumerate(wins)]
+            rect = (x, y, W, H)
+            if rect != self.rect or not self.shown:
+                self.win.set_size_request(W, H)
+                self.win.resize(W, H)
+                self.win.move(x, y)
+                self.win.realize()
+                # GTK may keep the old position of a popup that is resized at the same time;
+                # move the X window itself so it always sits over the right icon
+                self.win.get_window().move_resize(x, y, W, H)
+                self.shape(W, H)
+                self.rect = rect
+            ptr = self.pointer()           # highlight whatever is really under the pointer now
+            self.hot, self.on_x = self.cell_at(ptr[0] - x, ptr[1] - y) if ptr else (-1, False)
+            if not self.shown:
+                self.shown, self.press = True, None
+                self.win.show()
+                dbg('preview show', e.key, len(wins), rect)
+            self.out_since = None
+            if not self.poll_t:
+                self.poll_t = GLib.timeout_add(200, self.poll)
+            self.area.queue_draw()
+
+        @staticmethod
+        def pointer():
+            try:
+                _, x, y = Gdk.Display.get_default().get_default_seat().get_pointer().get_position()
+                return x, y
+            except Exception:
+                return None
+
+        def poll(self):
+            """While up: close once the pointer has been away from the dock and the previews for a
+            moment. Catches leave events that never came (and pointer warps, grabs, key navigation)."""
+            if not self.shown:
+                self.poll_t = None
+                return False
+            p = self.pointer()
+            if p is None:
+                return True
+            x, y = p
+            d = self.dock
+            px, py, pw, ph = self.rect
+            (dx, dy), dw = d.pos, d.width()
+            inside = ((px <= x < px + pw and py <= y < dy) or         # previews + the gap below them
+                      (dx <= x < dx + dw and dy <= y < dy + d.h))      # the dock
+            if inside or (self.sticky is not None and p == self.sticky):
+                self.out_since = None
+                return True
+            self.sticky = None
+            now = time.monotonic()
+            if self.out_since is None:
+                self.out_since = now
+            elif now - self.out_since >= PREVIEW_HIDE_MS / 1000:
+                self.hide()
+                self.poll_t = None
+                return False
+            return True
+
+        def hide(self):
+            if not self.shown:
+                return
+            self.shown, self.entry, self.press = False, None, None
+            self.win.hide()
+            self.dock.pv_gone = (self.rect, time.monotonic())
+            dbg('preview hide')
+
+        def shape(self, W, H):
+            """Rounded corners via the window shape (there is no alpha channel to fade them out)."""
+            r, rects = self.R, []
+            for yy in range(r):
+                dx = int(round(r - math.sqrt(max(0.0, r * r - (r - yy - 0.5) ** 2))))
+                rects.append(cairo.RectangleInt(dx, yy, W - 2 * dx, 1))
+                rects.append(cairo.RectangleInt(dx, H - 1 - yy, W - 2 * dx, 1))
+            rects.append(cairo.RectangleInt(0, r, W, max(1, H - 2 * r)))
+            self.win.shape_combine_region(cairo.Region(rects))
+
+        def cell_at(self, x, y):
+            for i, (win, cx, cy) in enumerate(self.cells):
+                if cx <= x < cx + self.cw and cy <= y < cy + self.ch:
+                    bx, by = cx + self.cw - 13, cy + 12
+                    return i, (x - bx) ** 2 + (y - by) ** 2 <= 9 ** 2
+            return -1, False
+
+        def draw(self, widget, cr):
+            d = self.dock
+            W, H = self.rect[2], self.rect[3]
+            cr.set_source_rgb(*self.BG)
+            cr.paint()
+            d.rounded(cr, 0.5, 0.5, W - 1, H - 1, self.R)
+            cr.set_source_rgb(*self.LINE)
+            cr.set_line_width(1)
+            cr.stroke()
+            active = d.scr.get_active_window()
+            font = Pango.FontDescription.from_string('Sans 9')
+            for i, (win, x, y) in enumerate(self.cells):
+                hot = i == self.hot
+                if hot:
+                    d.rounded(cr, x, y, self.cw, self.ch, 7)
+                    cr.set_source_rgba(*TEAL, 0.20)
+                    cr.fill()
+                # title row: small icon + name (ellipsized), × on the hovered cell
+                mi = win.get_mini_icon()
+                if mi is not None:
+                    if mi.get_width() != 16:
+                        mi = mi.scale_simple(16, 16, GdkPixbuf.InterpType.BILINEAR)
+                    Gdk.cairo_set_source_pixbuf(cr, mi, x + self.PAD, y + 4)
+                    cr.paint()
+                lay = PangoCairo.create_layout(cr)
+                lay.set_font_description(font)
+                lay.set_text(win.get_name() or self.entry.name, -1)
+                lay.set_ellipsize(Pango.EllipsizeMode.END)
+                lay.set_width(max(10, self.cw - 2 * self.PAD - 20 - (20 if hot else 0)) * Pango.SCALE)
+                cr.move_to(x + self.PAD + 21, y + 4)
+                cr.set_source_rgb(*SNOW)
+                PangoCairo.show_layout(cr, lay)
+                if hot:
+                    bx, by = x + self.cw - 13, y + 12
+                    cr.arc(bx, by, 8, 0, 2 * math.pi)
+                    cr.set_source_rgb(*(self.RED if self.on_x else self.LINE))
+                    cr.fill()
+                    cr.set_source_rgb(*SNOW)
+                    cr.set_line_width(1.4)
+                    for sx in (-1, 1):
+                        cr.move_to(bx - 3.2, by - 3.2 * sx)
+                        cr.line_to(bx + 3.2, by + 3.2 * sx)
+                    cr.stroke()
+                # thumbnail, centred in its box
+                bx, by = x + self.PAD, y + self.TITLE + self.PAD // 2
+                t = d.thumbs.get(win.get_xid())
+                mini = win.is_minimized()
+                if t is not None:
+                    surf, (sw, sh) = t[0], t[1]
+                    f = min(self.tw / sw, self.th / sh, 1.0)
+                    dw, dh = sw * f, sh * f
+                    ox, oy = bx + (self.tw - dw) / 2, by + (self.th - dh) / 2
+                    cr.save()
+                    cr.rectangle(int(ox), int(oy), int(dw), int(dh))
+                    cr.clip()
+                    cr.translate(int(ox), int(oy))
+                    cr.scale(f, f)
+                    cr.set_source_surface(surf, 0, 0)
+                    cr.get_source().set_filter(cairo.FILTER_GOOD if f < 1 else cairo.FILTER_FAST)
+                    cr.paint_with_alpha(0.5 if mini else 1.0)
+                    cr.restore()
+                    frame = (int(ox) + 0.5, int(oy) + 0.5, int(dw) - 1, int(dh) - 1)
+                else:
+                    # never seen on screen (opened behind others, other workspace...): its app icon
+                    frame = (bx + 0.5, by + 0.5, self.tw - 1, self.th - 1)
+                    cr.rectangle(*frame)
+                    cr.set_source_rgb(0.18, 0.204, 0.251)
+                    cr.fill()
+                    pb = d.big_icon(self.entry, win)
+                    if pb is not None:
+                        Gdk.cairo_set_source_pixbuf(cr, pb, bx + (self.tw - pb.get_width()) // 2,
+                                                    by + (self.th - pb.get_height()) // 2)
+                        cr.paint_with_alpha(0.5 if mini else 0.9)
+                cr.rectangle(*frame)
+                focused = active is not None and win == active and not mini
+                cr.set_source_rgba(*(TEAL if focused else SNOW), 0.9 if focused else 0.18)
+                cr.set_line_width(2 if focused else 1)
+                cr.stroke()
+            return True
+
+        def on_motion(self, widget, ev):
+            self.dock.cancel_hide()
+            self.sticky = None
+            i, onx = self.cell_at(ev.x, ev.y)
+            if (i, onx) != (self.hot, self.on_x):
+                self.hot, self.on_x = i, onx
+                widget.queue_draw()
+            return True
+
+        def on_leave(self, widget, ev):
+            if ev.detail != Gdk.NotifyType.INFERIOR:
+                if self.sticky is not None and self.pointer() == self.sticky:
+                    return False           # we moved/shrank under a still pointer (a window closed)
+                if self.hot != -1:
+                    self.hot, self.on_x = -1, False
+                    widget.queue_draw()
+                self.dock.schedule_hide()
+            return False
+
+        def on_press(self, widget, ev):
+            if ev.type == Gdk.EventType.BUTTON_PRESS:
+                self.press = (self.cell_at(ev.x, ev.y), ev.button)
+            return True
+
+        def on_release(self, widget, ev):
+            press, self.press = self.press, None
+            (i, onx) = self.cell_at(ev.x, ev.y)
+            if not press or press[0][0] != i or press[1] != ev.button or i < 0:
+                return True
+            win = self.cells[i][0]
+            d = self.dock
+            if (ev.button == 1 and onx and press[0][1]) or ev.button == 2:
+                dbg('preview close', win.get_xid())
+                win.close(d.server_time())
+            elif ev.button == 1:
+                dbg('preview pick', win.get_xid())
+                self.hide()
+                d.bring(win)
+            return True
+
     class Dock:
         def __init__(self):
             self.root = Gdk.get_default_root_window()
@@ -347,6 +608,10 @@ def run():
             self.dclick_ms = min(max(Gtk.Settings.get_default().get_property('gtk-double-click-time'), 250), 500)
             self.parent_xid = None     # mate-panel window we are stacked above (WM_TRANSIENT_FOR)
             self.placed = None
+            self.thumbs = {}           # xid -> (small server-side surface, (w, h), time): window previews
+            self.pv_timer = self.pv_hide_t = None
+            self.pv_gone = None        # (rect, time) the preview popup last covered
+            self.big = {}
             self.drag = False
             self.bg = None
             self.h = 40
@@ -367,6 +632,9 @@ def run():
             except Exception:
                 self.bgs = None
             self.load_bg()
+            sh = self.size[1]
+            self.tsize = (224, 140) if sh >= 1200 else (184, 115)
+            self.pv = Preview(self)
 
             w = self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
             w.set_title('ghibli-dock')
@@ -469,6 +737,7 @@ def run():
             self.wkey.pop(win.get_xid(), None)
             self.snaps.pop(win.get_xid(), None)
             self.settle.pop(win.get_xid(), None)
+            self.thumbs.pop(win.get_xid(), None)
             self.rebuild()
 
         def rebuild(self):
@@ -522,6 +791,13 @@ def run():
             self.n_pinned = len(ents)
             self.place()
             self.area.queue_draw()
+            if self.pv.shown:              # a window opened/closed while the previews are up
+                e = next((x for x in self.entries if x.key == self.pv.entry.key), None)
+                if e is not None and self.want_preview(e):
+                    self.pv.sticky = self.pv.pointer()     # stay up even if we shrink away from it
+                    self.pv.show(e)
+                else:
+                    self.pv.hide()
 
         # ---------- geometry
         def slot_x(self, i):
@@ -718,16 +994,171 @@ def run():
                     self.entries.insert(tgt, self.entries.pop(src))
                     self.press = (tgt, self.press[1])
                 i = tgt
+                self.hide_preview()
             if i != self.hover:
                 self.hover = i
                 widget.queue_draw()
+                if not self.drag:
+                    self.hover_changed(i)
+            elif self.pv.shown and i >= 0 and self.pv.entry is self.entries[i]:
+                self.cancel_hide()
             return True
 
         def on_leave(self, widget, ev):
             if self.hover != -1:
                 self.hover = -1
                 widget.queue_draw()
+            self.cancel_show()
+            if self.pv.shown:
+                self.schedule_hide()
             return False
+
+        # ---------- window previews
+        def want_preview(self, e):
+            mode = self.conf.get('previews', 'all')      # dock.json: "all" | "multi" | "off"
+            return bool(e.windows) and (mode == 'all' or (mode == 'multi' and len(e.windows) > 1))
+
+        def hover_changed(self, i):
+            self.cancel_show()
+            e = self.entries[i] if 0 <= i < len(self.entries) else None
+            if e is not None and self.want_preview(e):
+                self.cancel_hide()
+                if self.pv.shown:
+                    if self.pv.entry is not e:
+                        self.pv.show(e)          # already browsing: switch at once
+                else:
+                    self.pv_timer = GLib.timeout_add(PREVIEW_MS, self.show_timer, e)
+            elif self.pv.shown:
+                self.schedule_hide()
+
+        def show_timer(self, e):
+            self.pv_timer = None
+            m = getattr(self, '_menu', None)
+            if (0 <= self.hover < len(self.entries) and self.entries[self.hover] is e and not self.drag
+                    and self.press is None and not (m and m.get_visible()) and self.want_preview(e)):
+                self.pv.show(e)
+            return False
+
+        def cancel_show(self):
+            if self.pv_timer:
+                GLib.source_remove(self.pv_timer)
+                self.pv_timer = None
+
+        def schedule_hide(self):
+            if not self.pv_hide_t:
+                self.pv_hide_t = GLib.timeout_add(PREVIEW_HIDE_MS, self.hide_timer)
+
+        def hide_timer(self):
+            self.pv_hide_t = None
+            self.pv.hide()
+            return False
+
+        def cancel_hide(self):
+            if self.pv_hide_t:
+                GLib.source_remove(self.pv_hide_t)
+                self.pv_hide_t = None
+
+        def hide_preview(self):
+            self.cancel_show()
+            self.cancel_hide()
+            self.pv.hide()
+
+        def big_icon(self, e, win):
+            pb = self.big.get(e.key)
+            if pb is None:
+                if e.info and e.info.get_icon():
+                    ii = Gtk.IconTheme.get_default().lookup_by_gicon(e.info.get_icon(), 48,
+                                                                      Gtk.IconLookupFlags.FORCE_SIZE)
+                    try:
+                        pb = ii.load_icon() if ii else None
+                    except GLib.Error:
+                        pb = None
+                if pb is None:
+                    pb = win.get_icon() or self.icon(e)
+                if pb is not None and pb.get_width() != 48:
+                    pb = pb.scale_simple(48, 48, GdkPixbuf.InterpType.BILINEAR)
+                self.big[e.key] = pb
+            return pb
+
+        def blocked(self, rect):
+            """True if the preview popup covers (or just covered, so the window under it may not have
+            repainted yet) part of rect = (x0, y0, x1, y1): a copy of the screen there is not the window."""
+            x0, y0, x1, y1 = rect
+            rs = [self.pv.rect] if self.pv.shown else []
+            if self.pv_gone and time.monotonic() - self.pv_gone[1] < 0.6:
+                rs.append(self.pv_gone[0])
+            return any(r and r[0] < x1 and r[0] + r[2] > x0 and r[1] < y1 and r[1] + r[3] > y0 for r in rs)
+
+        def scaled(self, set_src, w, h, tw, th):
+            """Shrink a w x h source to tw x th on the X server (RENDER), halving step by step so text
+            and edges stay readable; only the small result is kept."""
+            while True:
+                nw = (w + 1) // 2 if w > 2 * tw else tw
+                nh = (h + 1) // 2 if h > 2 * th else th
+                out = self.root.create_similar_surface(cairo.CONTENT_COLOR, max(1, nw), max(1, nh))
+                cr = cairo.Context(out)
+                cr.scale(nw / w, nh / h)
+                set_src(cr)
+                cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+                cr.get_source().set_extend(cairo.EXTEND_PAD)
+                cr.paint()
+                out.flush()
+                if (nw, nh) == (tw, th):
+                    return out
+                w, h = nw, nh
+                set_src = (lambda c, s=out: c.set_source_surface(s, 0, 0))
+
+        def thumb_dims(self, w, h):
+            TW, TH = self.tsize
+            f = min(TW / w, TH / h, 1.0)
+            return max(1, int(round(w * f))), max(1, int(round(h * f)))
+
+        def visible_rect(self, win):
+            """On-screen part of win above the bar as (x0, y0, x1, y1), or None if it can't be copied."""
+            if win.is_minimized():
+                return None
+            ws = win.get_workspace()
+            if ws is not None and ws != self.scr.get_active_workspace() and not win.is_pinned():
+                return None
+            x, y, w, h = win.get_geometry()
+            sw, sh = self.size
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(sw, x + w), min(sh - self.h, y + h)
+            if x1 - x0 < 40 or y1 - y0 < 40:
+                return None
+            return x0, y0, x1, y1
+
+        def capture(self, win, max_age=1.0):
+            """Fresh preview of a visible, unobstructed window straight from the screen."""
+            xid = win.get_xid()
+            old = self.thumbs.get(xid)
+            if old and time.monotonic() - old[2] < max_age:
+                return
+            if self.settle.get(xid, 0) > time.monotonic() or self.anims:
+                return
+            r = self.visible_rect(win)
+            if r is None or self.covered(win, r) or self.blocked(r):
+                return
+            x0, y0, x1, y1 = r
+            tw, th = self.thumb_dims(x1 - x0, y1 - y0)
+            try:
+                surf = self.scaled(lambda cr: Gdk.cairo_set_source_window(cr, self.root, -x0, -y0),
+                                   x1 - x0, y1 - y0, tw, th)
+            except Exception as ex:
+                dbg('capture failed', ex)
+                return
+            self.thumbs[xid] = (surf, (tw, th), time.monotonic())
+
+        def thumb_from_snap(self, xid):
+            s = self.snaps.get(xid)
+            if not s:
+                return
+            surf, (x, y, w, h), _ = s
+            tw, th = self.thumb_dims(w, h)
+            try:
+                self.thumbs[xid] = (self.scaled(lambda cr: cr.set_source_surface(surf, 0, 0), w, h, tw, th),
+                                    (tw, th), time.monotonic())
+            except Exception as ex:
+                dbg('thumb failed', ex)
 
         def on_press(self, widget, ev):
             if ev.type != Gdk.EventType.BUTTON_PRESS:
@@ -737,6 +1168,7 @@ def run():
             if ev.button == 1 and i >= 0:
                 self.press, self.drag = (i, ev.x), False
             elif ev.button == 3 and i >= 0:
+                self.hide_preview()
                 self.menu(self.entries[i], ev)
             return True
 
@@ -769,6 +1201,8 @@ def run():
             if i < 0:
                 return False
             e = self.entries[i]
+            if self.want_preview(e):
+                return False               # the previews show the window titles
             n = len(e.windows)
             tip.set_text(e.name + (f'  ·  {n} window' + ('s' if n != 1 else '') if n else ''))
             return True
@@ -844,6 +1278,13 @@ def run():
             active = self.scr.get_active_window()
             dbg('click', e.key, [(w.get_xid(), w.is_minimized(), self.recent(w)) for w in wins],
                 'active', active and active.get_xid())
+            if len(wins) > 1 and self.want_preview(e):
+                # several windows: let the user pick one from the previews instead of cycling blindly
+                self.cancel_show()
+                self.cancel_hide()
+                self.pv.show(e)
+                return
+            self.hide_preview()
             if len(wins) == 1:
                 win = wins[0]
                 g = self.genie_for(win)
@@ -866,7 +1307,7 @@ def run():
             self.bring((visible or stacked)[-1])
 
         def minimize(self, win):
-            self.snap(win)
+            self.snap(win, thumb_age=0)
             self.intent[win.get_xid()] = ('min', time.monotonic())
             win.minimize()
 
@@ -963,7 +1404,7 @@ def run():
                     return True
             return False
 
-        def snap(self, win, retry=True):
+        def snap(self, win, retry=True, thumb_age=THUMB_EVERY):
             xid = win.get_xid()
             if win.is_minimized() or self.wkey.get(xid) is None:
                 return
@@ -976,14 +1417,17 @@ def run():
             wait = max(self.settle.get(xid, 0) - time.monotonic(), 0.3 if self.live_anims() else 0)
             if wait > 0:
                 if retry:
-                    GLib.timeout_add(int(wait * 1000) + 50, lambda: self.snap(win, False) and False)
+                    GLib.timeout_add(int(wait * 1000) + 50, lambda: self.snap(win, False, thumb_age) and False)
                 return
             x, y, w, h = win.get_geometry()
             sw, sh = self.size
             x0, y0, x1, y1 = max(0, x), max(0, y), min(sw, x + w), min(sh - self.h, y + h)
             if x1 - x0 < 40 or y1 - y0 < 40:
                 return
-            if xid in self.snaps and self.covered(win, (x0, y0, x1, y1)):
+            if self.blocked((x0, y0, x1, y1)):
+                return          # our preview popup is (or just was) on top of it
+            cov = self.covered(win, (x0, y0, x1, y1))
+            if xid in self.snaps and cov:
                 return          # a window on top would end up in the picture; the previous one is better
             surf = self.root.create_similar_surface(cairo.CONTENT_COLOR, x1 - x0, y1 - y0)
             cr = cairo.Context(surf)
@@ -991,6 +1435,9 @@ def run():
             cr.paint()
             surf.flush()
             self.snaps[win.get_xid()] = (surf, (x0, y0, x1 - x0, y1 - y0), time.monotonic())
+            t = self.thumbs.get(xid)
+            if not cov and (t is None or time.monotonic() - t[2] >= thumb_age):
+                self.thumb_from_snap(xid)
             if len(self.snaps) > SNAP_KEEP:
                 oldest = min(self.snaps, key=lambda k: self.snaps[k][2])
                 del self.snaps[oldest]   # the server pixmap is freed with the last reference
@@ -1006,6 +1453,8 @@ def run():
             if a is not None and a.get_xid() in self.wkey:
                 GLib.timeout_add(250, lambda: self.snap(a) and False)
             self.area.queue_draw()
+            if self.pv.shown:
+                self.pv.area.queue_draw()
 
         def on_geometry(self, win):
             if getattr(win, '_snap_t', None):
@@ -1028,6 +1477,8 @@ def run():
                 # restored (by us or anything else): its pixels need a moment before we trust them
                 self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
             self.area.queue_draw()
+            if self.pv.shown:
+                self.pv.area.queue_draw()
 
     Wnck.set_client_type(Wnck.ClientType.PAGER)
     GLib.set_prgname('ghibli-dock')

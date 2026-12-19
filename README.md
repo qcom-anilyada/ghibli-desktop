@@ -54,7 +54,9 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
 | `~/.config/conky/Ghibli/start.sh off weather` | hide a conky widget (`weather`, `clock`, `calendar`). The toggles on the desktop do the same. |
 
 - **Dock:**
-  - left click opens or raises an app, or minimises it;
+  - left click opens or raises an app, or minimises it; with several windows it shows their previews;
+  - hover an icon to see previews of its open windows: click one to bring it up, × or a middle click closes it
+    (set `"previews": "multi"` or `"off"` in `dock.json` to show them only for apps with several windows, or never);
   - middle click opens a new window;
   - right click shows the window list and the pin/unpin options;
   - drag an icon to reorder.
