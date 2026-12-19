@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Ghibli desktop cards (papers, market news, widget toggles)
+Exec=/bin/sh -c "sleep 12; mkdir -p @HOME@/.cache/ghibli-cards; exec /usr/bin/python3 -I @HOME@/.local/share/ghibli/cards/ghibli-cards.py >@HOME@/.cache/ghibli-cards/app.log 2>&1"
+X-MATE-Autostart-enabled=true
+NoDisplay=true

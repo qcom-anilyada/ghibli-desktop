@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Ghibli wallpaper rotation
+Exec=@HOME@/.local/bin/ghibli-wallpaper loop 30
+X-MATE-Autostart-enabled=true
+NoDisplay=true

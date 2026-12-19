@@ -1,0 +1,949 @@
+#!/usr/bin/python3 -I
+"""ghibli-dock: centred task dock for the bottom bar (pinned apps + open windows, genie minimise).
+
+  ghibli-dock run            start the dock (autostart does this)
+  ghibli-dock add <app>      pin an app (matched by .desktop name, e.g. vlc, calc, firefox)
+  ghibli-dock remove <app>   unpin an app
+  ghibli-dock list           show the pinned apps in order
+
+In the dock:
+  left click     open the app / bring its window up / minimise it if it is already in front
+                 (several windows: cycles through them)
+  middle click   new window
+  right click    window list, New window, Keep in dock / Remove from dock, Close all
+  drag an icon   reorder;  drop an app from the menu onto the dock to pin it
+Dots under an icon = open windows (teal = focused app, ring = minimised).
+"""
+import fcntl, glob, json, os, re, subprocess, sys, time
+
+HOME = os.path.expanduser('~')
+CONF = os.path.join(HOME, '.config/ghibli/dock.json')
+LOCK = os.path.join(HOME, '.cache/ghibli-dock.lock')
+APP_DIRS = ['/usr/share/applications', os.path.join(HOME, '.local/share/applications'),
+            '/var/lib/snapd/desktop/applications', '/var/lib/flatpak/exports/share/applications',
+            os.path.join(HOME, '.local/share/flatpak/exports/share/applications')]
+DEFAULT_PINNED = ['caja.desktop', 'mate-terminal.desktop', 'google-chrome.desktop',
+                  'firefox_firefox.desktop', 'firefox.desktop', 'code.desktop',
+                  'com.microsoft.VSCode.desktop', 'pluma.desktop', 'mate-screenshot.desktop']
+
+
+# ---------------------------------------------------------------- config + CLI (no display needed)
+def load_conf():
+    try:
+        with open(CONF) as f:
+            c = json.load(f)
+        if isinstance(c.get('pinned'), list):
+            return c
+    except (OSError, ValueError):
+        pass
+    # first run: pin whichever of the defaults are installed (one browser is enough)
+    pinned = [e for e in DEFAULT_PINNED if os.path.isabs(entry_path(e))]
+    browsers = [e for e in pinned if 'chrome' in e or 'firefox' in e]
+    code = [e for e in pinned if e in ('code.desktop', 'com.microsoft.VSCode.desktop')]
+    drop = set(browsers[1:]) | set(code[1:])
+    return {'pinned': [e for e in pinned if e not in drop]}
+
+
+def save_conf(c):
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    with open(CONF + '.tmp', 'w') as f:
+        json.dump(c, f, indent=1)
+    os.replace(CONF + '.tmp', CONF)
+
+
+def app_name(path):
+    try:
+        with open(path, errors='replace') as f:
+            for line in f:
+                if line.startswith('Name='):
+                    return line[5:].strip()
+    except OSError:
+        pass
+    return os.path.basename(path)
+
+
+def find_app(q):
+    ql = q.lower().removesuffix('.desktop')
+    if os.path.isfile(q) and q.endswith('.desktop'):
+        return [os.path.abspath(q)]
+    ranked = []   # tier 0: exact file/app name, 1: "*-calc" / "*.calc", 2: substring; shorter first
+    for d in APP_DIRS:
+        for p in sorted(glob.glob(os.path.join(d, '*.desktop'))):
+            b = os.path.basename(p)[:-8].lower()
+            n = app_name(p).lower()
+            if ql in (b, n):
+                tier = 0
+            elif b.endswith('.' + ql) or b.endswith('-' + ql):
+                tier = 1
+            elif ql in b or ql in n:
+                tier = 2
+            else:
+                continue
+            ranked.append((tier, len(b), p))
+    return [p for *_, p in sorted(ranked)]
+
+
+def entry_for_path(path):
+    """Pin by desktop id when the file is in a standard applications dir, else by absolute path."""
+    return os.path.basename(path) if os.path.dirname(path) in APP_DIRS else path
+
+
+def entry_path(e):
+    if os.path.isabs(e):
+        return e
+    for d in APP_DIRS:
+        p = os.path.join(d, e)
+        if os.path.isfile(p):
+            return p
+    return e
+
+
+def cli_add(q):
+    hits = find_app(q)
+    if not hits:
+        sys.exit(f'no application matching "{q}" (try: ls /usr/share/applications)')
+    if len(hits) > 1:
+        print('also matched: ' + ', '.join(os.path.basename(h) for h in hits[1:6]))
+    c = load_conf()
+    e = entry_for_path(hits[0])
+    if e in c['pinned']:
+        print(f'{app_name(hits[0])} is already in the dock')
+        return
+    c['pinned'].append(e)
+    save_conf(c)
+    print(f'pinned {app_name(hits[0])} ({e})')
+
+
+def cli_remove(q):
+    ql = q.lower()
+    c = load_conf()
+    hit = [e for e in c['pinned'] if ql == e.lower().removesuffix('.desktop')] or \
+          [e for e in c['pinned'] if ql in e.lower() or ql in app_name(entry_path(e)).lower()]
+    if not hit:
+        sys.exit(f'no pinned app matching "{q}" (see: ghibli-dock list)')
+    if len(hit) > 1:
+        sys.exit('ambiguous: ' + ', '.join(f'{e} ({app_name(entry_path(e))})' for e in hit))
+    c['pinned'].remove(hit[0])
+    save_conf(c)
+    print(f'unpinned {app_name(entry_path(hit[0]))}')
+
+
+def cli_list():
+    for i, e in enumerate(load_conf()['pinned'], 1):
+        print(f'{i:2}. {app_name(entry_path(e)):28} {e}')
+
+
+# ---------------------------------------------------------------- the dock
+def run():
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    lock = open(LOCK, 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit('ghibli-dock is already running')
+
+    import math, signal, importlib.util
+    import cairo
+    import gi
+    for ns, v in (('Gtk', '3.0'), ('Gdk', '3.0'), ('GdkX11', '3.0'), ('Wnck', '3.0')):
+        gi.require_version(ns, v)
+    from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gtk, Wnck
+
+    spec = importlib.util.spec_from_file_location('ghibli_layout', os.path.join(HOME, '.local/share/ghibli/layout.py'))
+    layout = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(layout)
+
+    SLOT, ICON, PAD, SEP = 44, 28, 10, 14
+    TEAL, SNOW = (0.533, 0.753, 0.816), (0.847, 0.871, 0.914)
+    GENIE_MS, BAND = 560, 4
+    REV_START = 0.75        # restore begins with the lamp tip already out of the icon (1.0 = hidden for ~0.2 s)
+    SETTLE_S = 0.8          # after a window maps/restores, wait this long before trusting its pixels
+    STALE_S = 3.0           # an animation older than this is assumed stuck and torn down
+    DEBUG = bool(os.environ.get('GHIBLI_DOCK_DEBUG'))
+
+    def dbg(*a):
+        if DEBUG:
+            print('%.3f' % time.monotonic(), *a, file=sys.stderr, flush=True)
+
+    def ease(p):
+        """Cubic ease-in-out: starts gently, speeds through the middle, settles softly."""
+        return 4 * p * p * p if p < 0.5 else 1 - (-2 * p + 2) ** 3 / 2
+    SNAP_EVERY, SNAP_KEEP = 1500, 6
+
+    def smooth(e0, e1, x):
+        t = min(1.0, max(0.0, (x - e0) / (e1 - e0)))
+        return t * t * (3 - 2 * t)
+
+    def hexrgb(s):
+        s = (s or '#2e3440').lstrip('#')
+        try:
+            return tuple(int(s[i:i + 2], 16) / 255 for i in (0, 2, 4))
+        except ValueError:
+            return (0.18, 0.204, 0.251)
+
+    class AppIndex:
+        """desktop files -> lookup tables used to put each window under the right icon."""
+        def __init__(self):
+            self.wmclass, self.base, self.exe = {}, {}, {}
+            for info in Gio.AppInfo.get_all():
+                if not isinstance(info, Gio.DesktopAppInfo):
+                    continue
+                aid = info.get_id() or ''
+                self.add(info, aid)
+
+        def add(self, info, aid):
+            wc = (info.get_startup_wm_class() or '').lower()
+            if wc:
+                self.wmclass.setdefault(wc, aid)
+            b = aid.removesuffix('.desktop').lower()
+            self.base.setdefault(b, aid)
+            self.base.setdefault(b.rsplit('.', 1)[-1], aid)
+            exe = os.path.basename(info.get_executable() or '').lower()
+            if exe:
+                self.exe.setdefault(exe, aid)
+
+    class Entry:
+        def __init__(self, key, info=None, pinned=False):
+            self.key, self.info, self.pinned = key, info, pinned
+            self.windows = []          # Wnck.Window, in opening order
+            self.launch_until = 0
+            self.pix = None
+            self.name = info.get_display_name() if info else key[3:]
+
+    class Genie:
+        """Magic-lamp animation drawn without a compositor: a shaped override-redirect window whose
+        rows are bands of a server-side snapshot, bent and slid into the dock icon."""
+        def __init__(self, dock, surf, rect, target, reverse, done=None):
+            self.dock, self.surf, self.reverse, self.done = dock, surf, reverse, done
+            self.over = False
+            self.X, self.Y, self.W, self.H = rect
+            self.cx, self.ty = target
+            sw, sh = dock.size
+            bx0, by0 = max(0, min(self.X, self.cx - ICON)), max(0, self.Y)
+            bx1, by1 = min(sw, max(self.X + self.W, self.cx + ICON)), min(sh, max(self.Y + self.H, self.ty + 2))
+            self.bx, self.by, self.bw, self.bh = bx0, by0, max(1, bx1 - bx0), max(1, by1 - by0)
+            self.bands = []
+            w = self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+            w.set_app_paintable(True)
+            w.set_size_request(self.bw, self.bh)
+            w.resize(self.bw, self.bh)
+            w.move(self.bx, self.by)
+            w.connect('draw', self.draw)
+            self.t0 = time.monotonic()
+            dbg('genie start reverse=%s box=%s rect=%s' % (reverse, (self.bx, self.by, self.bw, self.bh), rect))
+            self.frame(0.0 if not reverse else REV_START)
+            w.realize()
+            self.apply_shape()
+            w.show()
+            GLib.timeout_add(15, self.tick)
+
+        def frame(self, t):
+            X, Y, W, H, cx, ty = self.X, self.Y, self.W, self.H, self.cx, self.ty
+            D = max(1.0, ty - Y)
+            bend = smooth(0.0, 0.35, t)
+            stretch = smooth(0.0, 0.45, t)
+            slide = smooth(0.2, 1.0, t)
+            top = Y + slide * D
+            bot = (Y + H) + (ty - (Y + H)) * stretch
+            bands = []
+            if bot - top >= 1:
+                y = top
+                while y < bot:
+                    hb = min(BAND, bot - y)
+                    u = min(1.0, max(0.0, (y + hb / 2 - Y) / D))
+                    k = bend * smooth(0.0, 1.0, u)
+                    left = X + (cx - ICON / 2 - X) * k
+                    right = (X + W) + (cx + ICON / 2 - X - W) * k
+                    r0 = (y - top) / (bot - top) * H
+                    r1 = (y + hb - top) / (bot - top) * H
+                    if right - left >= 1:
+                        bands.append((left, y, right - left, hb, r0, max(0.01, r1 - r0)))
+                    y += hb
+            self.bands = bands
+
+        def apply_shape(self):
+            reg = cairo.Region([cairo.RectangleInt(int(l - self.bx), int(y - self.by),
+                                                   max(1, int(math.ceil(w))), max(1, int(math.ceil(h))))
+                                for l, y, w, h, *_ in self.bands] or [cairo.RectangleInt(0, 0, 1, 1)])
+            self.win.shape_combine_region(reg)
+
+        def draw(self, widget, cr):
+            for l, y, w, h, r0, rh in self.bands:
+                cr.save()
+                cr.rectangle(int(l - self.bx), int(y - self.by), max(1, math.ceil(w)), max(1, math.ceil(h)))
+                cr.clip()
+                cr.translate(l - self.bx, y - self.by)
+                cr.scale(w / self.W, h / rh)
+                cr.set_source_surface(self.surf, 0, -r0)
+                cr.get_source().set_filter(cairo.FILTER_FAST)
+                cr.paint()
+                cr.restore()
+            return True
+
+        def tick(self):
+            if self.over:
+                return False
+            try:
+                p = min(1.0, (time.monotonic() - self.t0) * 1000 / GENIE_MS)
+                e = ease(p)
+                # Restore starts at REV_START, not 1.0: at t > ~0.9 the window is still folded inside
+                # the icon, so starting there showed nothing for ~0.2 s and then a sudden pop.
+                self.frame(REV_START * (1.0 - e) if self.reverse else e)
+                if p >= 1.0:
+                    self.run_done()
+                    # keep the last frame a moment so a restored window is mapped before we vanish
+                    GLib.timeout_add(140 if self.reverse else 0, self.finish)
+                    return False
+                self.apply_shape()
+                self.win.queue_draw()
+                return True
+            except Exception as ex:          # never leave a half-finished genie (or a window minimised)
+                dbg('genie error', ex)
+                self.run_done()
+                self.finish()
+                return False
+
+        def run_done(self):
+            if self.done:
+                d, self.done = self.done, None
+                d()
+
+        def finish(self):
+            if self.over:
+                return False
+            self.over = True
+            dbg('genie finish reverse=%s' % self.reverse)
+            self.dock.anims.discard(self)
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+            return False
+
+    class Dock:
+        def __init__(self):
+            self.root = Gdk.get_default_root_window()
+            self.size = layout.screen()
+            self.index = AppIndex()
+            self.conf = load_conf()
+            self.entries, self.wkey = [], {}
+            self.snaps = {}            # xid -> (surface, (x, y, w, h), time)
+            self.settle = {}           # xid -> monotonic time before which its pixels aren't trusted
+            self.anims, self.hover, self.press = set(), -1, None
+            self.drag = False
+            self.bg = None
+            try:
+                self.bgs = Gio.Settings.new_with_path('org.mate.panel.toplevel.background',
+                                                      '/org/mate/panel/toplevels/bottom/background/')
+                self.bgs.connect('changed', lambda *_: self.load_bg())
+            except Exception:
+                self.bgs = None
+            self.load_bg()
+
+            w = self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+            w.set_title('ghibli-dock')
+            w.set_type_hint(Gdk.WindowTypeHint.DOCK)
+            w.set_decorated(False)
+            w.set_resizable(True)
+            w.set_keep_above(True)
+            w.stick()
+            w.set_skip_taskbar_hint(True)
+            w.set_skip_pager_hint(True)
+            w.set_accept_focus(False)
+            w.set_app_paintable(True)
+            da = self.area = Gtk.DrawingArea()
+            da.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
+                          Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+            da.connect('draw', self.draw)
+            da.connect('button-press-event', self.on_press)
+            da.connect('button-release-event', self.on_release)
+            da.connect('motion-notify-event', self.on_motion)
+            da.connect('leave-notify-event', self.on_leave)
+            da.set_has_tooltip(True)
+            da.connect('query-tooltip', self.on_tooltip)
+            da.drag_dest_set(Gtk.DestDefaults.ALL, [Gtk.TargetEntry.new('text/uri-list', 0, 0)],
+                             Gdk.DragAction.COPY | Gdk.DragAction.LINK)
+            da.connect('drag-data-received', self.on_drop)
+            w.add(da)
+            w.connect('map-event', lambda *_: [GLib.timeout_add(ms, self.place) for ms in (200, 900)] and False)
+
+            self.scr = Wnck.Screen.get_default()
+            self.scr.force_update()
+            self.scr.connect('window-opened', lambda s, win: self.track(win, True))
+            self.scr.connect('window-closed', self.on_closed)
+            self.scr.connect('active-window-changed', self.on_active)
+            self.scr.connect('window-stacking-changed', lambda *_: self.keep_on_top())
+            for win in self.scr.get_windows():
+                self.track(win, False)
+            self.rebuild()
+            w.show_all()
+
+            mon = Gio.File.new_for_path(CONF).monitor_file(Gio.FileMonitorFlags.NONE, None)
+            mon.connect('changed', self.on_conf_file)
+            self.mon = mon
+            GLib.timeout_add(SNAP_EVERY, self.periodic_snap)
+            GLib.timeout_add_seconds(4, self.check_screen)
+            Gdk.Screen.get_default().connect('size-changed', lambda *_: self.check_screen())
+
+        # ---------- panel background
+        def load_bg(self):
+            g = (lambda k: self.bgs.get_string(k)) if self.bgs else (lambda k: '')
+            kind, color, image = g('type'), g('color'), g('image')
+            self.bg = ('color', hexrgb(color), None)
+            if kind == 'image' and image and os.path.isfile(image):
+                try:
+                    self.bg = ('image', hexrgb(color), GdkPixbuf.Pixbuf.new_from_file(image))
+                except GLib.Error:
+                    pass
+            if hasattr(self, 'area'):
+                self.area.queue_draw()
+
+        # ---------- windows -> entries
+        def wanted(self, win):
+            return (win.get_window_type() in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG)
+                    and not win.is_skip_tasklist() and win.get_pid() != os.getpid())
+
+        def key_for(self, win):
+            names = [n.lower() for n in (win.get_class_group_name(), win.get_class_instance_name()) if n]
+            pinned = {e.key for e in self.entries if e.pinned} | set(self.conf['pinned'])
+            for table in (self.index.wmclass, self.index.base, self.index.exe):
+                hits = [table[n] for n in names if n in table]
+                for h in hits:
+                    if h in pinned:
+                        return h
+                if hits:
+                    return hits[0]
+            return 'wm:' + (win.get_class_group_name() or win.get_name() or 'window')
+
+        def track(self, win, new):
+            if not self.wanted(win):
+                return
+            self.wkey[win.get_xid()] = self.key_for(win)
+            self.clear_icon_geometry(win)
+            win.connect('state-changed', self.on_state)
+            win.connect('geometry-changed', self.on_geometry)
+            if new:
+                self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
+                self.rebuild()
+
+        def clear_icon_geometry(self, win):
+            """Without _NET_WM_ICON_GEOMETRY Marco skips its own wireframe minimise effect."""
+            try:
+                disp = Gdk.Display.get_default()
+                gw = GdkX11.X11Window.foreign_new_for_display(disp, win.get_xid())
+                disp.error_trap_push()
+                Gdk.property_delete(gw, Gdk.Atom.intern('_NET_WM_ICON_GEOMETRY', False))
+                disp.error_trap_pop_ignored()
+            except Exception:
+                pass
+
+        def on_closed(self, scr, win):
+            self.wkey.pop(win.get_xid(), None)
+            self.snaps.pop(win.get_xid(), None)
+            self.settle.pop(win.get_xid(), None)
+            self.rebuild()
+
+        def rebuild(self):
+            old = {e.key: e for e in self.entries}
+            ents = []
+            for k in self.conf['pinned']:
+                e = old.get(k)
+                if e is None or not e.pinned:
+                    info = None
+                    try:
+                        info = (Gio.DesktopAppInfo.new_from_filename(k) if os.path.isabs(k)
+                                else Gio.DesktopAppInfo.new(k))
+                    except TypeError:
+                        info = None
+                    if info is None:
+                        continue
+                    e = Entry(k, info, True)
+                    if os.path.isabs(k):
+                        self.index.add(info, k)
+                ents.append(e)
+            keys = {e.key for e in ents}
+            byxid = {w.get_xid(): w for w in self.scr.get_windows()}
+            for e in ents:
+                e.windows = []
+            extra = {}
+            for xid, k in self.wkey.items():
+                win = byxid.get(xid)
+                if win is None:
+                    continue
+                if k in keys:
+                    target = next(e for e in ents if e.key == k)
+                else:
+                    target = extra.get(k)
+                    if target is None:
+                        prev = old.get(k)
+                        info = prev.info if prev else None
+                        if info is None and not k.startswith('wm:'):
+                            try:
+                                info = Gio.DesktopAppInfo.new(k)
+                            except TypeError:
+                                info = None
+                        target = extra[k] = Entry(k, info, False)
+                        if prev:
+                            target.pix = prev.pix
+                target.windows.append(win)
+            for e in ents + list(extra.values()):
+                e.windows.sort(key=lambda w: w.get_xid())
+                if e.windows:
+                    e.launch_until = 0
+            self.entries = ents + list(extra.values())
+            self.n_pinned = len(ents)
+            self.place()
+            self.area.queue_draw()
+
+        # ---------- geometry
+        def slot_x(self, i):
+            x = PAD + i * SLOT
+            if self.n_pinned and i >= self.n_pinned and len(self.entries) > self.n_pinned:
+                x += SEP
+            return x
+
+        def width(self):
+            n = len(self.entries)
+            return 2 * PAD + n * SLOT + (SEP if 0 < self.n_pinned < n else 0)
+
+        def bar_h(self):
+            try:
+                return int(subprocess.run(['dconf', 'read', '/org/mate/panel/toplevels/bottom/size'],
+                                          capture_output=True, text=True).stdout.strip() or 40)
+            except ValueError:
+                return 40
+
+        def place(self):
+            W, H = self.size
+            self.h = self.bar_h()
+            w = max(SLOT, self.width())
+            self.pos = ((W - w) // 2, H - self.h)
+            self.win.set_size_request(w, self.h)
+            self.win.resize(w, self.h)
+            self.win.move(*self.pos)
+            dbg('place', self.pos, w, self.h, 'entries', len(self.entries))
+            return False
+
+        def check_screen(self):
+            s = layout.screen()
+            if s != self.size:
+                self.size = s
+                self.place()
+            return True
+
+        def keep_on_top(self):
+            gw = self.win.get_window()
+            if not gw:
+                return
+            stack = [w.get_xid() for w in self.scr.get_windows_stacked()]
+            me = gw.get_xid()
+            panels = [w.get_xid() for w in self.scr.get_windows_stacked()
+                      if w.get_window_type() == Wnck.WindowType.DOCK and w.get_xid() != me]
+            if me in stack and any(stack.index(p) > stack.index(me) for p in panels if p in stack):
+                dbg('raise above panel')
+                gw.raise_()
+
+        def slot_at(self, x):
+            for i in range(len(self.entries)):
+                sx = self.slot_x(i)
+                if sx <= x < sx + SLOT:
+                    return i
+            return -1
+
+        def icon_target(self, e):
+            try:
+                i = self.entries.index(e)
+            except ValueError:
+                i = max(0, len(self.entries) // 2)
+            return (self.pos[0] + self.slot_x(i) + SLOT // 2, self.pos[1] + self.h // 2)
+
+        # ---------- drawing
+        def icon(self, e):
+            if e.pix is None:
+                pb = None
+                if e.info and e.info.get_icon():
+                    ii = Gtk.IconTheme.get_default().lookup_by_gicon(e.info.get_icon(), ICON,
+                                                                      Gtk.IconLookupFlags.FORCE_SIZE)
+                    if ii:
+                        try:
+                            pb = ii.load_icon()
+                        except GLib.Error:
+                            pb = None
+                if pb is None and e.windows:
+                    pb = e.windows[0].get_icon()
+                if pb is None:
+                    ii = Gtk.IconTheme.get_default().lookup_icon('application-x-executable', ICON,
+                                                                 Gtk.IconLookupFlags.FORCE_SIZE)
+                    pb = ii.load_icon() if ii else None
+                if pb is not None and (pb.get_width() != ICON or pb.get_height() != ICON):
+                    pb = pb.scale_simple(ICON, ICON, GdkPixbuf.InterpType.BILINEAR)
+                e.pix = pb
+            return e.pix
+
+        def draw(self, widget, cr):
+            kind, rgb, img = self.bg
+            if kind == 'image' and img is not None:
+                Gdk.cairo_set_source_pixbuf(cr, img, -self.pos[0], 0)
+            else:
+                cr.set_source_rgb(*rgb)
+            cr.paint()
+            active = self.scr.get_active_window()
+            now = time.monotonic()
+            iy = (self.h - ICON) // 2 - 2
+            for i, e in enumerate(self.entries):
+                x = self.slot_x(i)
+                if i == self.n_pinned and 0 < i < len(self.entries):
+                    cr.set_source_rgba(*SNOW, 0.18)
+                    cr.rectangle(x - SEP // 2 - 1, 10, 1, self.h - 20)
+                    cr.fill()
+                if i == self.hover:
+                    self.rounded(cr, x + 2, 2, SLOT - 4, self.h - 4, 9)
+                    cr.set_source_rgba(*TEAL, 0.18)
+                    cr.fill()
+                pb = self.icon(e)
+                if pb is not None:
+                    alpha = 1.0
+                    if e.launch_until > now:
+                        alpha = 0.45 + 0.55 * (0.5 + 0.5 * math.cos(now * 7))
+                    elif not e.windows and not e.pinned:
+                        alpha = 0.6
+                    Gdk.cairo_set_source_pixbuf(cr, pb, x + (SLOT - ICON) // 2, iy)
+                    cr.paint_with_alpha(alpha)
+                n = min(4, len(e.windows))
+                if n:
+                    focused = active is not None and active in e.windows
+                    col = TEAL if focused else SNOW
+                    gap = 6
+                    x0 = x + SLOT / 2 - (n - 1) * gap / 2
+                    for j in range(n):
+                        win = e.windows[j]
+                        cr.arc(x0 + j * gap, self.h - 4.5, 1.8, 0, 2 * math.pi)
+                        cr.set_source_rgba(*col, 1.0 if focused else 0.85)
+                        if win.is_minimized():
+                            cr.set_line_width(1.0)
+                            cr.stroke()
+                        else:
+                            cr.fill()
+            return True
+
+        @staticmethod
+        def rounded(cr, x, y, w, h, r):
+            cr.new_sub_path()
+            cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+            cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+            cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+            cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+            cr.close_path()
+
+        # ---------- pointer
+        def on_motion(self, widget, ev):
+            i = self.slot_at(ev.x)
+            if self.press and self.press[0] < self.n_pinned and abs(ev.x - self.press[1]) > 8:
+                self.drag = True
+                tgt = max(0, min(self.n_pinned - 1, int((ev.x - PAD) // SLOT)))
+                src = self.press[0]
+                if tgt != src:
+                    p = self.conf['pinned']
+                    p.insert(tgt, p.pop(src))
+                    self.entries.insert(tgt, self.entries.pop(src))
+                    self.press = (tgt, self.press[1])
+                i = tgt
+            if i != self.hover:
+                self.hover = i
+                widget.queue_draw()
+            return True
+
+        def on_leave(self, widget, ev):
+            if self.hover != -1:
+                self.hover = -1
+                widget.queue_draw()
+            return False
+
+        def on_press(self, widget, ev):
+            if ev.type != Gdk.EventType.BUTTON_PRESS:
+                return True
+            i = self.slot_at(ev.x)
+            dbg('press', ev.button, ev.x, 'slot', i)
+            if ev.button == 1 and i >= 0:
+                self.press, self.drag = (i, ev.x), False
+            elif ev.button == 3 and i >= 0:
+                self.menu(self.entries[i], ev)
+            return True
+
+        def on_release(self, widget, ev):
+            press, self.press = self.press, None
+            dbg('release', ev.button, ev.x, 'press', press, 'drag', self.drag)
+            if self.drag:
+                self.drag = False
+                save_conf(self.conf)
+                self.rebuild()
+                return True
+            i = self.slot_at(ev.x)
+            if i < 0:
+                return True
+            e = self.entries[i]
+            if ev.button == 1 and press and press[0] == i:
+                self.click(e, ev.time)
+            elif ev.button == 2:
+                self.launch(e, ev.time)
+            return True
+
+        def on_tooltip(self, widget, x, y, kb, tip):
+            i = self.slot_at(x)
+            if i < 0:
+                return False
+            e = self.entries[i]
+            n = len(e.windows)
+            tip.set_text(e.name + (f'  ·  {n} window' + ('s' if n != 1 else '') if n else ''))
+            return True
+
+        def on_drop(self, widget, ctx, x, y, data, info, ts):
+            changed = False
+            for uri in data.get_uris() or []:
+                path = Gio.File.new_for_uri(uri).get_path() or ''
+                if path.endswith('.desktop') and os.path.isfile(path):
+                    e = entry_for_path(path)
+                    if e not in self.conf['pinned']:
+                        self.conf['pinned'].append(e)
+                        changed = True
+            if changed:
+                save_conf(self.conf)
+                self.rebuild()
+
+        def on_conf_file(self, mon, f, other, event):
+            if event in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED):
+                c = load_conf()
+                if c != self.conf:
+                    self.conf = c
+                    self.rebuild()
+
+        # ---------- actions
+        def launch(self, e, ts):
+            if not e.info:
+                return
+            ctx = Gdk.Display.get_default().get_app_launch_context()
+            ctx.set_timestamp(ts)
+            try:
+                e.info.launch([], ctx)
+            except GLib.Error as err:
+                print('launch failed:', err, file=sys.stderr)
+                return
+            e.launch_until = time.monotonic() + 10
+            GLib.timeout_add(50, self.pulse)
+
+        def pulse(self):
+            self.area.queue_draw()
+            return any(e.launch_until > time.monotonic() for e in self.entries)
+
+        def bring(self, win, ts):
+            ws = win.get_workspace()
+            if ws is not None and ws != self.scr.get_active_workspace():
+                ws.activate(ts)
+            if win.is_minimized():
+                self.restore(win, ts)
+            else:
+                win.activate(ts)
+
+        def click(self, e, ts):
+            wins = e.windows
+            if not wins:
+                self.launch(e, ts)
+                return
+            active = self.scr.get_active_window()
+            dbg('click', e.key, [(w.get_xid(), w.is_minimized()) for w in wins], 'active', active and active.get_xid())
+            if len(wins) == 1:
+                win = wins[0]
+                if win == active and not win.is_minimized():
+                    self.minimize(win)
+                else:
+                    self.bring(win, ts)
+                return
+            if active in wins and not active.is_minimized():
+                self.bring(wins[(wins.index(active) + 1) % len(wins)], ts)
+                return
+            stacked = [w for w in self.scr.get_windows_stacked() if w in wins]
+            visible = [w for w in stacked if not w.is_minimized()]
+            self.bring((visible or stacked)[-1], ts)
+
+        def minimize(self, win):
+            self.snap(win)
+            win.minimize()
+
+        def restore(self, win, ts):
+            s = self.snaps.get(win.get_xid())
+            dbg('restore', win.get_xid(), 'snap', s and s[1], 'anims', len(self.anims))
+            if s and self.live_anims() < 2:
+                def done():
+                    self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
+                    win.unminimize(ts)
+                    win.activate(ts)
+                self.anims.add(Genie(self, s[0], s[1], self.icon_target(self.entry_of(win)), True, done))
+            else:
+                win.unminimize(ts)
+                win.activate(ts)
+
+        def entry_of(self, win):
+            return next((e for e in self.entries if win in e.windows), None)
+
+        def menu(self, e, ev):
+            m = Gtk.Menu()
+            for win in e.windows:
+                title = win.get_name() or e.name
+                title = (title[:60] + '…') if len(title) > 61 else title
+                it = Gtk.MenuItem(label=('◌  ' if win.is_minimized() else '●  ') + title)
+                it.connect('activate', lambda _i, w=win: self.bring(w, Gtk.get_current_event_time()))
+                m.append(it)
+            if e.windows:
+                m.append(Gtk.SeparatorMenuItem())
+            if e.info:
+                it = Gtk.MenuItem(label='New window')
+                it.connect('activate', lambda *_: self.launch(e, Gtk.get_current_event_time()))
+                m.append(it)
+                if e.pinned:
+                    it = Gtk.MenuItem(label='Remove from dock')
+                    it.connect('activate', lambda *_: self.set_pinned(e, False))
+                else:
+                    it = Gtk.MenuItem(label='Keep in dock')
+                    it.connect('activate', lambda *_: self.set_pinned(e, True))
+                m.append(it)
+            if e.windows:
+                it = Gtk.MenuItem(label='Close all windows' if len(e.windows) > 1 else 'Close window')
+                it.connect('activate', lambda *_: [w.close(Gtk.get_current_event_time()) for w in list(e.windows)])
+                m.append(it)
+            m.show_all()
+            m.attach_to_widget(self.area, None)
+            m.popup_at_pointer(ev)
+            self._menu = m
+
+        def set_pinned(self, e, on):
+            p = self.conf['pinned']
+            if on and e.key not in p:
+                p.append(e.key)
+            elif not on and e.key in p:
+                p.remove(e.key)
+            save_conf(self.conf)
+            self.rebuild()
+
+        # ---------- snapshots + genie
+        def live_anims(self):
+            """Animations still running; anything older than STALE_S is stuck and gets torn down."""
+            now = time.monotonic()
+            for g in [g for g in self.anims if now - g.t0 > STALE_S]:
+                dbg('genie stale, dropping')
+                g.run_done()
+                g.finish()
+            return len(self.anims)
+
+        def covered(self, win, rect):
+            """True if another visible window sits above `win` and overlaps rect (the copy would show it)."""
+            x0, y0, x1, y1 = rect
+            ws = self.scr.get_active_workspace()
+            above = False
+            for o in self.scr.get_windows_stacked():          # bottom -> top
+                if o == win:
+                    above = True
+                    continue
+                if not above or o.is_minimized():
+                    continue
+                if o.get_window_type() in (Wnck.WindowType.DESKTOP, Wnck.WindowType.DOCK):
+                    continue
+                ows = o.get_workspace()
+                if ows is not None and ws is not None and ows != ws and not o.is_pinned():
+                    continue
+                ox, oy, ow, oh = o.get_geometry()
+                if ox < x1 and ox + ow > x0 and oy < y1 and oy + oh > y0:
+                    return True
+            return False
+
+        def snap(self, win, retry=True):
+            xid = win.get_xid()
+            if win.is_minimized() or self.wkey.get(xid) is None:
+                return
+            ws = win.get_workspace()
+            if ws is not None and ws != self.scr.get_active_workspace():
+                return
+            # Never photograph a window that isn't fully itself yet: one of our genies is on screen,
+            # or it was just mapped/restored and may not have repainted. Keep the old snapshot and
+            # try again once things settle.
+            wait = max(self.settle.get(xid, 0) - time.monotonic(), 0.3 if self.live_anims() else 0)
+            if wait > 0:
+                if retry:
+                    GLib.timeout_add(int(wait * 1000) + 50, lambda: self.snap(win, False) and False)
+                return
+            x, y, w, h = win.get_geometry()
+            sw, sh = self.size
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(sw, x + w), min(sh - self.h, y + h)
+            if x1 - x0 < 40 or y1 - y0 < 40:
+                return
+            if xid in self.snaps and self.covered(win, (x0, y0, x1, y1)):
+                return          # a window on top would end up in the picture; the previous one is better
+            surf = self.root.create_similar_surface(cairo.CONTENT_COLOR, x1 - x0, y1 - y0)
+            cr = cairo.Context(surf)
+            Gdk.cairo_set_source_window(cr, self.root, -x0, -y0)
+            cr.paint()
+            surf.flush()
+            self.snaps[win.get_xid()] = (surf, (x0, y0, x1 - x0, y1 - y0), time.monotonic())
+            if len(self.snaps) > SNAP_KEEP:
+                oldest = min(self.snaps, key=lambda k: self.snaps[k][2])
+                del self.snaps[oldest]   # the server pixmap is freed with the last reference
+
+        def periodic_snap(self):
+            a = self.scr.get_active_window()
+            if a is not None and a.get_xid() in self.wkey and not self.live_anims():
+                self.snap(a, False)
+            return True
+
+        def on_active(self, scr, prev):
+            a = scr.get_active_window()
+            if a is not None and a.get_xid() in self.wkey:
+                GLib.timeout_add(250, lambda: self.snap(a) and False)
+            self.area.queue_draw()
+
+        def on_geometry(self, win):
+            if getattr(win, '_snap_t', None):
+                GLib.source_remove(win._snap_t)
+            def later():
+                win._snap_t = None
+                if win == self.scr.get_active_window():
+                    self.snap(win)
+                return False
+            win._snap_t = GLib.timeout_add(300, later)
+
+        def on_state(self, win, changed, new):
+            dbg('state', win.get_xid(), 'changed', int(changed), 'new', int(new))
+            if changed & Wnck.WindowState.MINIMIZED and new & Wnck.WindowState.MINIMIZED:
+                s = self.snaps.get(win.get_xid())
+                if s and self.live_anims() < 2:
+                    self.anims.add(Genie(self, s[0], s[1], self.icon_target(self.entry_of(win)), False))
+            elif changed & Wnck.WindowState.MINIMIZED:
+                # restored (by us or anything else): its pixels need a moment before we trust them
+                self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
+            self.area.queue_draw()
+
+    Wnck.set_client_type(Wnck.ClientType.PAGER)
+    GLib.set_prgname('ghibli-dock')
+    Dock()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: Gtk.main_quit() or False)
+    Gtk.main()
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else ''
+    if cmd == 'run':
+        run()
+    elif cmd == 'list':
+        cli_list()
+    elif cmd == 'add' and len(a) > 1:
+        cli_add(' '.join(a[1:]))
+    elif cmd in ('remove', 'rm') and len(a) > 1:
+        cli_remove(' '.join(a[1:]))
+    elif cmd == 'watch':        # old autostart entry: the dock now centres itself
+        run()
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if cmd in ('-h', '--help', 'help') else 1)
+
+
+if __name__ == '__main__':
+    main()

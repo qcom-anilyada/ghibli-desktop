@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Ghibli dock (keep launchers centred)
+Exec=@HOME@/.local/bin/ghibli-dock run
+X-MATE-Autostart-enabled=true
+NoDisplay=true

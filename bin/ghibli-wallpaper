@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# ghibli-wallpaper: next | loop [minutes]   (cycles ~/Pictures/wallpapers/ghibli)
+DIR=$HOME/Pictures/wallpapers/ghibli
+IDX=$HOME/.cache/ghibli-wallpaper.idx
+next() {
+  mapfile -t W < <(ls "$DIR"/*.jpg "$DIR"/*.png 2>/dev/null | sort)
+  [ ${#W[@]} -gt 0 ] || { echo "no wallpapers in $DIR"; return 1; }
+  i=$(( ( $(cat "$IDX" 2>/dev/null || echo -1) + 1 ) % ${#W[@]} ))
+  echo "$i" > "$IDX"
+  gsettings set org.mate.background picture-options zoom
+  gsettings set org.mate.background picture-filename "${W[$i]}"
+}
+case "${1:-next}" in
+  next) next ;;
+  loop) # single instance
+        exec 9>"$HOME/.cache/ghibli-wallpaper.lock"; flock -n 9 || exit 0
+        while true; do next; sleep $(( ${2:-30} * 60 )); done ;;
+  *) echo "usage: ghibli-wallpaper {next|loop [minutes]}"; exit 1 ;;
+esac

@@ -1,0 +1,9 @@
+# Ghibli-style wallpapers, downloaded and colour-graded on the user's machine by install.sh.
+# The images are not redistributed here; they belong to their artists / rights holders (see THIRD_PARTY.md).
+# name           sha256-of-source                                                  url                                                     nordify args (scale dither saturation brightness drop-colours)
+01-meadow   f92ac2edbc117a874890f565413659aecb24ea34e1ccbdbcbfcb92b2338d172c  https://w.wallhaven.cc/full/96/wallhaven-96l5xd.png  2
+02-lantern  d3409487eb2a0eb59ba19d6affa29a9f2940aeeff478274e124bfbd63d5d0c1c  https://w.wallhaven.cc/full/x1/wallhaven-x17oqo.png  2 n 0.6 0.85 a3be8c,8fbcbb,b48ead,88c0d0
+03-forest   110a9b3a7ccf85c88606141c8e84872fbd6dd7dbc654a9bf44f830f95e76ee42  https://w.wallhaven.cc/full/z8/wallhaven-z8zkmw.jpg  2
+04-totoro   0050e391d4a4ff1ee002c33ef0e27fb17181717cd16d16a3a9cc2b7bcc18e957  https://w.wallhaven.cc/full/5d/wallhaven-5dlxq8.jpg  2
+05-tracks   9d83981a0af53bf98ee3aea824db2b1938c7f472b5259eb81cd006aaaaec4b8e  https://w.wallhaven.cc/full/e8/wallhaven-e8xzvl.png  2
+06-train    e7eb3f7c95723207bc485e3364cbe7a6ee8e88d82bb2dfc5c4fc36d34157b7ac  https://w.wallhaven.cc/full/r2/wallhaven-r28qk7.jpg  2 n 0.3 0.7 a3be8c,8fbcbb,ebcb8b,b48ead

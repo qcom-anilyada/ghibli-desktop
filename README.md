@@ -1,0 +1,98 @@
+# Ghibli desktop
+
+A calm, Nord-coloured, Studio-Ghibli-style look for the **MATE** desktop on Ubuntu:
+
+- **Wallpapers:** six Ghibli-style images, recoloured to the Nord palette. They rotate every 30 minutes, and there is a *Next wallpaper* button.
+- **Clock and weather:** a dot-matrix clock, plus weather and a week calendar, drawn with conky.
+- **Desktop cards:**
+  - **AI research papers** (Hugging Face trending, with upvotes);
+  - **market news** with India / US tabs (Google Finance, with publish times);
+  - each card is clickable and scrollable and has its own show/hide toggle.
+- **Task dock:** a centred dock in the bottom bar.
+  - It has pinned apps and dots for open windows.
+  - Minimised windows go into their icon with a "genie into the lamp" animation.
+- **Themes:** Nordic GTK theme, Tela-circle (nord) icons and the Bibata cursor. Window borders are easy to grab for resizing.
+- **Select-to-copy:** selecting text copies it, and it pastes with Ctrl+V or a middle click.
+- **Layout:** everything lays itself out on one grid and adapts when the screen size changes.
+
+## Requirements
+
+- Ubuntu 22.04 or 24.04. Other Ubuntu-based distros such as Linux Mint or Pop!_OS probably work too.
+- A **MATE session on X11**. The dock and the widgets use MATE's window manager (Marco) and its panel, so they **don't work in Ubuntu's default GNOME/Wayland session**. The installer installs MATE for you. Afterwards, log out, click the ⚙ gear on the login screen, choose **MATE**, and log in.
+- Internet access during install, to fetch the themes, fonts and wallpapers.
+
+## Install
+
+```sh
+git clone <this repo> ghibli-desktop     # or download and extract the .tar.gz
+cd ghibli-desktop
+./install.sh
+```
+
+It asks for your sudo password once, for `apt install`, and asks which city to show the weather for. If you leave the city empty, it detects your city from your IP.
+
+Options:
+
+| Option | Effect |
+|---|---|
+| `--city "Tokyo"` | Set the weather city without being asked |
+| `--yes` | No questions asked |
+| `--no-apt` | Skip apt and install the packages yourself (the list is in `install.sh`) |
+| `--refresh` | Download the themes, fonts and wallpapers again |
+| `--assets DIR` | Use files you already downloaded into DIR (e.g. if a proxy blocks GitHub downloads). The names don't matter: files are matched by sha256, and the URLs are in `install.sh` and `wallpapers/sources.txt`. |
+
+Everything goes into your home folder. Nothing system-wide changes except the apt packages. You can re-run `install.sh` at any time, for example to change the city.
+
+## Using it
+
+| | |
+|---|---|
+| `theme-switch next` | next wallpaper |
+| `theme-switch layout side` / `center` | move the clock to the top-right / the centre |
+| `theme-switch ghibli` | re-apply the whole look (e.g. after changing themes) |
+| `ghibli-dock add firefox` / `remove firefox` / `list` | pin, unpin or list the dock apps (right-clicking an icon works too) |
+| `~/.config/conky/Ghibli/start.sh off weather` | hide a conky widget (`weather`, `clock`, `calendar`). The toggles on the desktop do the same. |
+
+- **Dock:**
+  - left click opens or raises an app, or minimises it;
+  - middle click opens a new window;
+  - right click shows the window list and the pin/unpin options;
+  - drag an icon to reorder.
+- **Wallpapers:** put your own `.jpg`/`.png` files into `~/Pictures/wallpapers/ghibli/` and they join the rotation. `wallpapers/nordify.py in.jpg out.jpg` recolours any image to the Nord palette the same way.
+- **Settings:**
+  - `~/.config/ghibli/settings.json` holds the weather city;
+  - `dock.json` holds the pinned apps;
+  - `widgets.json` records which widgets are shown.
+- **Links:** they open in your default browser. Market news uses headless Google Chrome when it's installed (the Google Finance page needs it), otherwise the Google News feed.
+
+## Uninstall
+
+```sh
+./uninstall.sh            # remove our scripts and restore your previous MATE settings
+./uninstall.sh --purge    # ...and also the downloaded themes, icons, fonts and wallpapers
+```
+
+The apt packages, including MATE, are left installed. Remove them with apt if you want to.
+
+## What's where
+
+```
+bin/                 ghibli-dock, ghibli-wallpaper, theme-switch   -> ~/.local/bin
+share/ghibli/        layout grid, desktop cards, font helper       -> ~/.local/share/ghibli
+conky/Ghibli/        clock / weather / calendar widgets            -> ~/.config/conky/Ghibli
+themes/Nordic-Resize Marco window borders                          -> ~/.themes
+autostart/           session autostart entries                     -> ~/.config/autostart
+panel/bottom.dconf   the bottom bar layout
+wallpapers/          sources.txt (pinned URLs + sha256) and nordify.py
+```
+
+## Troubleshooting
+
+- **No widgets after login:** run `theme-switch ghibli`. Logs are in `~/.cache/ghibli-cards/app.log` and `~/.cache/ghibli-conky.log`.
+- **Weather shows `offline`:** wttr.in was unreachable. It retries every 30 minutes.
+- **Squares instead of dots in the clock:** the fonts are missing. Run `./install.sh --refresh`.
+- **Black instead of transparent widget backgrounds:** this means the widgets couldn't read the root window background. It can happen if another tool sets the wallpaper. Set the wallpaper with `theme-switch next`.
+
+## Licence
+
+MIT for the scripts (see `LICENSE`). The themes, fonts and wallpapers belong to their authors; see [THIRD_PARTY.md](THIRD_PARTY.md).

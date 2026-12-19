@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# theme-switch: Ghibli desktop controls
+#   ghibli               apply the full look (GTK, icons, cursor, window borders, wallpaper, widgets)
+#   next                 next wallpaper (widgets follow)
+#   layout center|side   move the dot-matrix clock to the centre or the top-right
+set -e
+G=$HOME/.config/conky/Ghibli
+case "${1:-}" in
+  ghibli)
+    [ -d "$HOME/.themes/Nordic/gtk-3.0" ] || { echo "Nordic theme missing in ~/.themes (re-run install.sh)"; exit 1; }
+    gsettings set org.mate.interface gtk-theme Nordic
+    gsettings set org.gnome.desktop.interface gtk-theme Nordic 2>/dev/null || true
+    gsettings set org.mate.interface icon-theme Tela-circle-nord-dark
+    gsettings set org.mate.peripherals-mouse cursor-theme Bibata-Modern-Classic
+    gsettings set org.mate.Marco.general theme Nordic-Resize
+    "$HOME/.local/bin/ghibli-wallpaper" next || true
+    "$G/start.sh"
+    C=$HOME/.local/share/ghibli/cards/ghibli-cards.py
+    pkill -u "$USER" -f "python3 -I $C" 2>/dev/null && sleep 1 || true
+    mkdir -p "$HOME/.cache/ghibli-cards"
+    setsid -f /usr/bin/python3 -I "$C" >"$HOME/.cache/ghibli-cards/app.log" 2>&1
+    setsid -f "$HOME/.local/bin/ghibli-dock" run >/dev/null 2>&1   # no-op if already running (lock file)
+    echo "Ghibli look applied" ;;
+  next)
+    "$HOME/.local/bin/ghibli-wallpaper" next ;;
+  layout)
+    case "${2:-}" in center|side) echo "$2" > "$G/layout"; "$G/start.sh"; echo "Clock layout: $2" ;;
+      *) echo "usage: theme-switch layout {center|side}"; exit 1 ;; esac ;;
+  *) echo "usage: theme-switch {ghibli|next|layout center|side}"; exit 1 ;;
+esac

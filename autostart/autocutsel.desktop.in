@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Select-to-copy sync
+Comment=Keep the select-to-copy selection and the Ctrl+C/V clipboard in sync
+Exec=sh -c "autocutsel -fork; autocutsel -selection PRIMARY -fork"
