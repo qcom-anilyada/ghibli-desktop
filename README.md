@@ -51,6 +51,7 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
 | `theme-switch layout side` / `center` | move the clock to the top-right / the centre |
 | `theme-switch ghibli` | re-apply the whole look (e.g. after changing themes) |
 | `ghibli-dock add firefox` / `remove firefox` / `list` | pin, unpin or list the dock apps (right-clicking an icon works too) |
+| `ghibli-dock restart` / `stop` | restart or stop the dock on this display (it restarts itself if it ever crashes) |
 | `~/.config/conky/Ghibli/start.sh off weather` | hide a conky widget (`weather`, `clock`, `calendar`). The toggles on the desktop do the same. |
 
 - **Dock:**
@@ -91,6 +92,7 @@ wallpapers/          sources.txt (pinned URLs + sha256) and nordify.py
 ## Troubleshooting
 
 - **No widgets after login:** run `theme-switch ghibli`. Logs are in `~/.cache/ghibli-cards/app.log` and `~/.cache/ghibli-conky.log`.
+- **No dock:** run `ghibli-dock restart`. Its log is in `~/.cache/ghibli-dock/<host>-d<display>.log`.
 - **Weather shows `offline`:** wttr.in was unreachable. It retries every 30 minutes.
 - **Squares instead of dots in the clock:** the fonts are missing. Run `./install.sh --refresh`.
 - **Black instead of transparent widget backgrounds:** this means the widgets couldn't read the root window background. It can happen if another tool sets the wallpaper. Set the wallpaper with `theme-switch next`.

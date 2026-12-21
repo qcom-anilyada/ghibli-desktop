@@ -1,7 +1,10 @@
 #!/usr/bin/python3 -I
 """ghibli-dock: centred task dock for the bottom bar (pinned apps + open windows, genie minimise).
 
-  ghibli-dock run            start the dock (autostart does this)
+  ghibli-dock start          start the dock and keep it running (autostart does this): restarts it
+                             if it ever dies, logs to ~/.cache/ghibli-dock/, ends with the session
+  ghibli-dock run            run the dock directly, without the restart guard
+  ghibli-dock stop|restart   stop / restart the dock on this display
   ghibli-dock add <app>      pin an app (matched by .desktop name, e.g. vlc, calc, firefox)
   ghibli-dock remove <app>   unpin an app
   ghibli-dock list           show the pinned apps in order
@@ -19,7 +22,9 @@ import fcntl, glob, json, os, re, subprocess, sys, time
 
 HOME = os.path.expanduser('~')
 CONF = os.path.join(HOME, '.config/ghibli/dock.json')
-LOCK = os.path.join(HOME, '.cache/ghibli-dock.lock')
+LOGDIR = os.path.join(HOME, '.cache/ghibli-dock')
+LOG_MAX = 256 * 1024
+BUSY = 3                # exit code of `run` when this display already has a dock
 APP_DIRS = ['/usr/share/applications', os.path.join(HOME, '.local/share/applications'),
             '/var/lib/snapd/desktop/applications', '/var/lib/flatpak/exports/share/applications',
             os.path.join(HOME, '.local/share/flatpak/exports/share/applications')]
@@ -135,13 +140,193 @@ def cli_list():
 
 
 # ---------------------------------------------------------------- the dock
-def run():
-    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-    lock = open(LOCK, 'w')
+# ---------- one dock per X display
+# The lock must not live in $HOME: home dirs are often shared (NFS) between sessions, displays and
+# machines, and a dock left over from an old session would then stop the new session's dock.
+def display_num():
+    d = os.environ.get('DISPLAY', '')
+    return re.sub(r'\W', '_', d.rpartition(':')[2].split('.')[0]) or '0'
+
+
+def runtime_path(name):
+    r = os.environ.get('XDG_RUNTIME_DIR', '')
+    if r and os.path.isdir(r) and os.access(r, os.W_OK):
+        return os.path.join(r, '%s-d%s.lock' % (name, display_num()))
+    return '/tmp/%s-%d-d%s.lock' % (name, os.getuid(), display_num())
+
+
+def try_lock(name):
+    """Hold an exclusive per-display lock for the life of the process; None if someone else has it."""
+    fd = os.open(runtime_path(name), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        sys.exit('ghibli-dock is already running')
+        os.close(fd)
+        return None
+    return fd
+
+
+def session_alive(sm_pid, xsock, ask_x=True):
+    """Is the desktop session we were started in still there?"""
+    if sm_pid:
+        try:
+            os.kill(sm_pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    if xsock and xsock_id() != xsock:      # the X server went away or was replaced by a new one
+        return False
+    if not ask_x:
+        return True
+    import ctypes, ctypes.util
+    try:
+        x = ctypes.CDLL(ctypes.util.find_library('X11') or 'libX11.so.6')
+    except OSError:
+        return True
+    x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+    x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    dpy = x.XOpenDisplay(None)
+    if not dpy:
+        return False
+    x.XCloseDisplay(dpy)
+    return True
+
+
+def xsock_id():
+    host = os.environ.get('DISPLAY', '').rpartition(':')[0]
+    if host not in ('', 'unix', os.uname().nodename, os.uname().nodename.split('.')[0]):
+        return None                         # a remote X server: its socket isn't ours to look at
+    try:
+        st = os.stat('/tmp/.X11-unix/X' + display_num())
+        return (st.st_ino, st.st_ctime)
+    except OSError:
+        return None
+
+
+def supervise():
+    """Keep one dock running on this display for as long as the desktop session lasts."""
+    import signal
+    end = time.monotonic() + 15
+    while (sup := try_lock('ghibli-dock-supervisor')) is None:
+        if time.monotonic() > end:          # this display's dock is already looked after
+            return
+        time.sleep(0.5)                     # ...or an old session's supervisor is just ending
+    os.makedirs(LOGDIR, exist_ok=True)
+    log = os.path.join(LOGDIR, '%s-d%s.log' % (os.uname().nodename.split('.')[0], display_num()))
+    m = re.search(r'\.ICE-unix/(\d+)', os.environ.get('SESSION_MANAGER', ''))
+    sm_pid, xsock = (int(m.group(1)) if m else None), xsock_id()
+    if sm_pid and not session_alive(sm_pid, None):
+        sm_pid = None                       # started from a shell that outlived its session: just follow X
+    if not session_alive(None, None):
+        sys.exit('ghibli-dock: cannot open display %s' % os.environ.get('DISPLAY', ''))
+    me = [sys.executable, '-I', os.path.abspath(sys.argv[0]), 'run']
+    state = {'child': None, 'stop': False}
+    out = [None]
+
+    def note(*a):
+        if out[0] is None or out[0].tell() > LOG_MAX:
+            if out[0]:
+                out[0].close()
+                os.replace(log, log + '.old')
+            out[0] = open(log, 'a', buffering=1)
+        out[0].write(time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(map(str, a)) + '\n')
+
+    def stop(*_):
+        state['stop'] = True
+        c = state['child']
+        if c and c.poll() is None:
+            c.terminate()
+    for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sg, stop)
+
+    def watchdog():
+        # If our session ends while the X server lives on (and a new session may start on it),
+        # step aside so that session's own dock, with its own environment, can take over.
+        while not state['stop']:
+            time.sleep(3)
+            if not session_alive(sm_pid, xsock, ask_x=False):
+                state['ended'] = True
+                stop()
+    import threading
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    note('supervisor', os.getpid(), 'on', os.environ.get('DISPLAY'), 'session', sm_pid)
+    fails, waiting = 0, False
+    while not state['stop']:
+        if not session_alive(sm_pid, xsock):
+            note('session ended, supervisor exits')
+            break
+        probe = try_lock('ghibli-dock')
+        if probe is None:                   # an unsupervised dock is already showing: wait for it to go
+            if not waiting:
+                note('another dock is running on this display, waiting for it to exit')
+            waiting = True
+            time.sleep(3)
+            continue
+        os.close(probe)
+        t0 = time.monotonic()
+        c = state['child'] = subprocess.Popen(me, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                              stderr=subprocess.STDOUT, text=True, errors='replace')
+        note('dock started, pid', c.pid)
+        waiting = False
+        for line in c.stdout:
+            note(' ', line.rstrip())
+        rc, ran = c.wait(), time.monotonic() - t0
+        if state.get('ended'):
+            note('session ended, dock stopped (%s), supervisor exits' % rc)
+            break
+        if state['stop'] or rc == 0:        # SIGTERM / pkill: stopped on purpose
+            note('dock stopped (%s)' % rc)
+            break
+        if rc == BUSY:                      # lost a race with another dock: go back to waiting
+            delay = 3
+        else:
+            fails = 0 if ran > 60 else fails + 1
+            delay = min(30, 2 ** fails)
+            note('dock exited with %s after %.0fs' % (rc, ran))
+            if not session_alive(sm_pid, xsock):
+                note('session ended, supervisor exits')
+                break
+            note('restarting in %ds' % delay)
+        end = time.monotonic() + delay
+        while not state['stop'] and time.monotonic() < end:
+            time.sleep(0.25)
+
+
+def stop():
+    """Stop this display's dock and its supervisor (other displays and sessions are left alone)."""
+    import signal
+    mine, found = display_num(), []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if os.stat('/proc/' + pid).st_uid != os.getuid() or int(pid) == os.getpid():
+                continue
+            argv = open('/proc/%s/cmdline' % pid, 'rb').read().split(b'\0')
+            env = dict(l.split(b'=', 1) for l in open('/proc/%s/environ' % pid, 'rb').read().split(b'\0') if b'=' in l)
+        except OSError:
+            continue
+        if not any(os.path.basename(a) == b'ghibli-dock' for a in argv[:3]):
+            continue
+        cmd = next((a for a in argv[1:] if a in (b'start', b'watch', b'run')), None)
+        d = env.get(b'DISPLAY', b'').decode(errors='replace')
+        if cmd and re.sub(r'\W', '_', d.rpartition(':')[2].split('.')[0]) == mine:
+            found.append((cmd != b'run', int(pid)))
+    for _, pid in sorted(found, reverse=True):      # supervisors first, so nothing restarts the dock
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.monotonic() + 5
+    while time.monotonic() < end and any(os.path.exists('/proc/%d' % p) for _, p in found):
+        time.sleep(0.1)
+
+
+def run():
+    lock = try_lock('ghibli-dock')
+    if lock is None:
+        print('ghibli-dock is already running on this display', file=sys.stderr)
+        sys.exit(BUSY)
 
     import math, signal, importlib.util
     import cairo
@@ -836,6 +1021,10 @@ def run():
             if s != self.size:
                 self.size = s
                 self.place()
+            if not self.win.get_mapped():   # never stay invisible, whatever unmapped us
+                dbg('dock was unmapped, showing it again')
+                self.win.show_all()
+                self.place(True)
             self.keep_on_top()         # in case a stacking-changed signal was missed
             return True
 
@@ -1234,7 +1423,15 @@ def run():
             ctx = Gdk.Display.get_default().get_app_launch_context()
             ctx.set_timestamp(ts)
             try:
-                e.info.launch([], ctx)
+                if e.info.get_boolean('DBusActivatable'):
+                    e.info.launch([], ctx)          # started by D-Bus, inherits nothing from us
+                else:                               # don't hand the app our log pipe as its stdout
+                    null = os.open(os.devnull, os.O_RDWR)
+                    try:
+                        e.info.launch_uris_as_manager_with_fds(
+                            [], ctx, GLib.SpawnFlags.SEARCH_PATH, None, None, None, None, null, null, null)
+                    finally:
+                        os.close(null)
             except GLib.Error as err:
                 print('launch failed:', err, file=sys.stderr)
                 return
@@ -1490,16 +1687,22 @@ def run():
 def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ''
-    if cmd == 'run':
+    if cmd in ('start', 'watch'):   # 'watch': old autostart entry
+        supervise()
+    elif cmd == 'run':
         run()
+    elif cmd == 'stop':
+        stop()
+    elif cmd == 'restart':
+        stop()
+        subprocess.Popen([os.path.abspath(sys.argv[0]), 'start'], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif cmd == 'list':
         cli_list()
     elif cmd == 'add' and len(a) > 1:
         cli_add(' '.join(a[1:]))
     elif cmd in ('remove', 'rm') and len(a) > 1:
         cli_remove(' '.join(a[1:]))
-    elif cmd == 'watch':        # old autostart entry: the dock now centres itself
-        run()
     else:
         print(__doc__.strip())
         sys.exit(0 if cmd in ('-h', '--help', 'help') else 1)

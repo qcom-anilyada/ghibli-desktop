@@ -261,7 +261,14 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) warn "~/.local/bin is not on you
 if [ $SESSION_OK = 1 ] && [ -n "${DISPLAY:-}" ] && pgrep -u "$USER" -x mate-session >/dev/null 2>&1; then
   say "starting it in this session"
   setsid -f mate-panel --replace >/dev/null 2>&1
-  pgrep -u "$USER" -f "ghibli-wallpaper loop" >/dev/null || setsid -f "$HOME/.local/bin/ghibli-wallpaper" loop 30 >/dev/null 2>&1
+  # replace this display's wallpaper loop and dock (an older version may be running)
+  d=${DISPLAY##*:}; d=${d%%.*}
+  for p in $(pgrep -u "$USER" -f "ghibli-wallpaper loop"); do
+    pd=$(tr '\0' '\n' 2>/dev/null < /proc/$p/environ | sed -n 's/^DISPLAY=//p'); pd=${pd##*:}
+    [ "${pd%%.*}" = "$d" ] && kill "$p" 2>/dev/null
+  done
+  "$HOME/.local/bin/ghibli-dock" stop 2>/dev/null
+  setsid -f "$HOME/.local/bin/ghibli-wallpaper" loop 30 >/dev/null 2>&1
   pgrep -u "$USER" -x autocutsel >/dev/null || { autocutsel -fork; autocutsel -selection PRIMARY -fork; } 2>/dev/null
   sleep 2
   "$HOME/.local/bin/theme-switch" ghibli || warn "theme-switch failed; try logging out and back in"

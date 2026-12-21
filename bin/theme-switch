@@ -19,7 +19,7 @@ case "${1:-}" in
     pkill -u "$USER" -f "python3 -I $C" 2>/dev/null && sleep 1 || true
     mkdir -p "$HOME/.cache/ghibli-cards"
     setsid -f /usr/bin/python3 -I "$C" >"$HOME/.cache/ghibli-cards/app.log" 2>&1
-    setsid -f "$HOME/.local/bin/ghibli-dock" run >/dev/null 2>&1   # no-op if already running (lock file)
+    setsid -f "$HOME/.local/bin/ghibli-dock" start >/dev/null 2>&1   # no-op if this display has one
     echo "Ghibli look applied" ;;
   next)
     "$HOME/.local/bin/ghibli-wallpaper" next ;;

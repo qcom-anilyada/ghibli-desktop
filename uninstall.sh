@@ -42,6 +42,7 @@ PY
 
 say "stopping the widgets, dock and wallpaper rotation"
 pkill -u "$USER" -f "$HOME/.local/bin/ghibli-wallpaper loop" 2>/dev/null
+pkill -u "$USER" -f "$HOME/.local/bin/ghibli-dock (start|watch)" 2>/dev/null   # the restart guard first
 pkill -u "$USER" -f "$HOME/.local/bin/ghibli-dock run" 2>/dev/null
 pkill -u "$USER" -f "python3 -I $HOME/.local/share/ghibli/cards/ghibli-cards.py" 2>/dev/null
 pkill -u "$USER" -f "conky -d -c $HOME/.config/conky/Ghibli/" 2>/dev/null
@@ -52,8 +53,9 @@ for f in ghibli-cards ghibli-conky ghibli-dock ghibli-wallpaper autocutsel; do
 done
 rm -f "$HOME/.local/bin/ghibli-dock" "$HOME/.local/bin/ghibli-wallpaper" "$HOME/.local/bin/theme-switch"
 rm -rf "$HOME/.local/share/ghibli" "$HOME/.config/conky/Ghibli" "$HOME/.themes/Nordic-Resize" \
-       "$HOME/.cache/ghibli-cards" "$HOME/.cache/ghibli-panel"
+       "$HOME/.cache/ghibli-cards" "$HOME/.cache/ghibli-panel" "$HOME/.cache/ghibli-dock"
 rm -f "$HOME"/.cache/ghibli-weather.txt "$HOME"/.cache/ghibli-wallpaper.* "$HOME"/.cache/ghibli-dock.lock \
+      "${XDG_RUNTIME_DIR:-/nonexistent}"/ghibli-dock-*.lock "${XDG_RUNTIME_DIR:-/nonexistent}"/ghibli-wallpaper-*.lock \
       "$HOME"/.cache/ghibli-conky.log
 rmdir "$HOME/.config/conky" 2>/dev/null
 

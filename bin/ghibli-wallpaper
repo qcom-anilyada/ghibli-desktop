@@ -12,8 +12,20 @@ next() {
 }
 case "${1:-next}" in
   next) next ;;
-  loop) # single instance
-        exec 9>"$HOME/.cache/ghibli-wallpaper.lock"; flock -n 9 || exit 0
-        while true; do next; sleep $(( ${2:-30} * 60 )); done ;;
+  loop) # one loop per X display, ending with its desktop session. The lock is kept out of $HOME:
+        # a shared (NFS) home would let a loop left over from an old session block the new one.
+        d=${DISPLAY##*:}; d=${d%%.*}; d=${d:-0}
+        R=${XDG_RUNTIME_DIR:-}; { [ -n "$R" ] && [ -d "$R" ] && [ -w "$R" ]; } || R=/tmp
+        L="$R/ghibli-wallpaper-$(id -u)-d$d.lock"; [ -L "$L" ] && exit 1
+        sm=${SESSION_MANAGER##*.ICE-unix/}; sm=${sm%%[!0-9]*}
+        [ -n "$sm" ] && ! kill -0 "$sm" 2>/dev/null && sm=   # started from a shell that outlived its session
+        alive() { [ -z "$sm" ] || kill -0 "$sm" 2>/dev/null; }
+        exec 9>"$L"
+        flock -w 30 9 || exit 0   # held: by this session's loop (fine), or an old one that is ending
+        every=$(( ${2:-30} * 60 )); t=$every
+        while alive; do
+          [ $t -ge $every ] && { next; t=0; }
+          sleep 10; t=$(( t + 10 ))
+        done ;;
   *) echo "usage: ghibli-wallpaper {next|loop [minutes]}"; exit 1 ;;
 esac
