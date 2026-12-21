@@ -78,7 +78,7 @@ cat <<EOF
   Ghibli desktop will:
     - install packages with apt (asks for your password)$( [ $APT = 0 ] && echo ' [skipped: --no-apt]')
     - download Nordic (GTK), Tela-circle (icons), Bibata (cursor), Doto + Space Mono (fonts)
-      and 6 wallpapers, all checked against pinned sha256 sums
+      and 14 wallpapers in two sets, all checked against pinned sha256 sums
     - copy its scripts to ~/.local/bin, ~/.local/share/ghibli, ~/.config/conky/Ghibli
     - replace your MATE panels with one bottom bar + a centred dock, and hide desktop icons
     - back up your current MATE settings first (undo with ./uninstall.sh)
@@ -194,19 +194,24 @@ EOF
 fi
 
 # ------------------------------------------------------------------ 5. wallpapers
-WD=$HOME/Pictures/wallpapers/ghibli
-mkdir -p "$WD"
-say "wallpapers -> $WD (downloaded from wallhaven.cc and colour-graded to the Nord palette)"
-while read -r name sum url args; do
-  case "$name" in ''|\#*) continue ;; esac
-  out="$WD/$name.jpg"
-  [ $REFRESH = 0 ] && [ -s "$out" ] && continue
-  src="$TMP/wp-$name.${url##*.}"
-  # shellcheck disable=SC2086  # args are word-split on purpose
-  fetch "$url" "$sum" "$src" && python3 -I "$REPO/wallpapers/nordify.py" "$src" "$out.tmp.jpg" $args \
-    && mv "$out.tmp.jpg" "$out" && echo "    $name" || { rm -f "$out.tmp.jpg"; warn "wallpaper $name skipped"; }
-done < "$REPO/wallpapers/sources.txt"
-[ -n "$(find "$WD" -maxdepth 1 \( -name '*.jpg' -o -name '*.png' \) -print -quit)" ] || warn "no wallpapers yet; drop any .jpg/.png into $WD"
+# Each set is a folder in ~/Pictures/wallpapers; switch with `theme-switch wallpapers NAME`.
+wallset() {  # wallset SET LIST CONVERTER DESCRIPTION
+  local WD=$HOME/Pictures/wallpapers/$1 name sum url args out src
+  mkdir -p "$WD"
+  say "wallpapers -> $WD ($4)"
+  while read -r name sum url args; do
+    case "$name" in ''|\#*) continue ;; esac
+    out="$WD/$name.jpg"
+    [ $REFRESH = 0 ] && [ -s "$out" ] && continue
+    src="$TMP/wp-$1-$name.${url##*.}"
+    # shellcheck disable=SC2086  # args are word-split on purpose
+    fetch "$url" "$sum" "$src" && python3 -I "$REPO/wallpapers/$3" "$src" "$out.tmp.jpg" $args \
+      && mv "$out.tmp.jpg" "$out" && echo "    $name" || { rm -f "$out.tmp.jpg"; warn "wallpaper $1/$name skipped"; }
+  done < "$REPO/wallpapers/$2"
+  [ -n "$(find "$WD" -maxdepth 1 \( -name '*.jpg' -o -name '*.png' \) -print -quit)" ] || warn "no wallpapers yet; drop any .jpg/.png into $WD"
+}
+wallset ghibli       sources.txt      nordify.py "downloaded from wallhaven.cc and colour-graded to the Nord palette"
+wallset ghibli-night ghibli-night.txt fit.py     "downloaded from wallhaven.cc, original colours"
 
 # ------------------------------------------------------------------ 6. our files
 say "installing the Ghibli scripts"

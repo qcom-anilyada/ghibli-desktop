@@ -2,7 +2,7 @@
 
 A calm, Nord-coloured, Studio-Ghibli-style look for the **MATE** desktop on Ubuntu:
 
-- **Wallpapers:** six Ghibli-style images, recoloured to the Nord palette. They rotate every 30 minutes, and there is a *Next wallpaper* button.
+- **Wallpapers:** two sets of Ghibli-style images: `ghibli` (six images recoloured to the Nord palette, the default) and `ghibli-night` (eight darker images in their original colours, picked so the widgets stand out). The current set rotates every 30 minutes, and there is a *Next wallpaper* button.
 - **Clock and weather:** a dot-matrix clock, plus weather and a week calendar, drawn with conky.
 - **Desktop cards:**
   - **AI research papers** (Hugging Face trending, with upvotes);
@@ -48,6 +48,8 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
 | | |
 |---|---|
 | `theme-switch next` | next wallpaper |
+| `theme-switch wallpapers` | list the wallpaper sets (`*` marks the current one) |
+| `theme-switch wallpapers ghibli-night` / `ghibli` / `next` | switch to a wallpaper set, or to the next one. The rotation and the *Next wallpaper* button follow the switch. |
 | `theme-switch layout side` / `center` | move the clock to the top-right / the centre |
 | `theme-switch ghibli` | re-apply the whole look (e.g. after changing themes) |
 | `ghibli-dock add firefox` / `remove firefox` / `list` | pin, unpin or list the dock apps (right-clicking an icon works too) |
@@ -61,7 +63,11 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
   - middle click opens a new window;
   - right click shows the window list and the pin/unpin options;
   - drag an icon to reorder.
-- **Wallpapers:** put your own `.jpg`/`.png` files into `~/Pictures/wallpapers/ghibli/` and they join the rotation. `wallpapers/nordify.py in.jpg out.jpg` recolours any image to the Nord palette the same way.
+- **Wallpapers:**
+  - put your own `.jpg`/`.png` files into a set's folder (e.g. `~/Pictures/wallpapers/ghibli/`) and they join its rotation;
+  - any new folder of images in `~/Pictures/wallpapers/` is a new set: `theme-switch wallpapers` lists it, and `theme-switch wallpapers FOLDER` switches to it;
+  - the current set is stored in `~/.config/ghibli/wallpaper-set`;
+  - `wallpapers/nordify.py in.jpg out.jpg` recolours any image to the Nord palette the same way as the `ghibli` set.
 - **Settings:**
   - `~/.config/ghibli/settings.json` holds the weather city;
   - `dock.json` holds the pinned apps;
@@ -86,7 +92,7 @@ conky/Ghibli/        clock / weather / calendar widgets            -> ~/.config/
 themes/Nordic-Resize Marco window borders                          -> ~/.themes
 autostart/           session autostart entries                     -> ~/.config/autostart
 panel/bottom.dconf   the bottom bar layout
-wallpapers/          sources.txt (pinned URLs + sha256) and nordify.py
+wallpapers/          sources.txt / ghibli-night.txt (pinned URLs + sha256), nordify.py, fit.py
 ```
 
 ## Troubleshooting

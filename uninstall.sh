@@ -75,14 +75,15 @@ dconf reset -f /org/mate/panel/   # empty = MATE's default panel layout on next 
 if [ -n "$B" ]; then
   dconf_load /org/mate/ "$B" || warn "could not load $B"
 fi
-rm -f "$CFG/settings.json" "$CFG/dock.json" "$CFG/widgets.json"
+rm -f "$CFG/settings.json" "$CFG/dock.json" "$CFG/widgets.json" "$CFG/wallpaper-set"
 [ -n "$B" ] && echo "    (backup kept at $B)" || rmdir "$CFG" 2>/dev/null
 
 if [ $PURGE = 1 ]; then
   say "removing downloaded themes, fonts and wallpapers"
   rm -rf "$HOME/.themes/Nordic" "$HOME/.icons/Bibata-Modern-Classic" \
          "$HOME/.icons/Tela-circle-nord" "$HOME/.icons/Tela-circle-nord-dark" "$HOME/.icons/Tela-circle-nord-light" \
-         "$HOME/.local/share/fonts/ghibli" "$HOME/Pictures/wallpapers/ghibli"
+         "$HOME/.local/share/fonts/ghibli" "$HOME/Pictures/wallpapers/ghibli" \
+         "$HOME/Pictures/wallpapers/ghibli-night"
   fc-cache -f "$HOME/.local/share/fonts" >/dev/null 2>&1
 fi
 

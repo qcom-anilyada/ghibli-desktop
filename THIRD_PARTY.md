@@ -18,8 +18,9 @@ The OFL text for both fonts is saved next to them in `~/.local/share/fonts/ghibl
 ## Wallpapers
 
 The wallpapers are **not** included in this repository. `install.sh` downloads them from
-[wallhaven.cc](https://wallhaven.cc) and recolours them to the Nord palette on your
-machine (`wallpapers/nordify.py`). They are fan art and stills in the style of Studio
+[wallhaven.cc](https://wallhaven.cc). It recolours the `ghibli` set to the Nord palette on your
+machine (`wallpapers/nordify.py`); the `ghibli-night` set keeps its original colours and is only
+downscaled (`wallpapers/fit.py`). They are fan art and stills in the style of Studio
 Ghibli films. The rights stay with their creators and rights holders, and they are for
 personal desktop use. The pages are:
 
@@ -32,8 +33,22 @@ personal desktop use. The pages are:
 | 05-tracks | https://wallhaven.cc/w/e8xzvl |
 | 06-train | https://wallhaven.cc/w/r28qk7 |
 
+`ghibli-night` set:
+
+| File | Source page |
+|---|---|
+| 01-lantern-depths | https://wallhaven.cc/w/5g3pl8 |
+| 02-kiki-night-city | https://wallhaven.cc/w/r2oy3w (artist: https://www.deviantart.com/ricodz) |
+| 03-totoro-tree-night | https://wallhaven.cc/w/x8oxez (artist: https://www.artstation.com/artwork/b5Pw5a) |
+| 04-misty-fields | https://wallhaven.cc/w/weqzzr (still from *Only Yesterday*, https://www.ghibli.jp/works/omoide/) |
+| 05-hotel-dusk | https://wallhaven.cc/w/r7rrp7 |
+| 06-garden-night | https://wallhaven.cc/w/d5987g |
+| 07-totoro-moon | https://wallhaven.cc/w/4ygx17 (artist: http://cargocollective.com/SLiD3/) |
+| 08-totoro-minimal | https://wallhaven.cc/w/4dp5zo |
+
 If you publish screenshots or forks, link back to these pages. To use your own images
-instead, put any `.jpg`/`.png` files in `~/Pictures/wallpapers/ghibli/`.
+instead, put any `.jpg`/`.png` files in `~/Pictures/wallpapers/ghibli/`, or make a new set folder
+next to it (see the README).
 
 ## Online data used by the widgets
 

@@ -2,6 +2,8 @@
 # theme-switch: Ghibli desktop controls
 #   ghibli               apply the full look (GTK, icons, cursor, window borders, wallpaper, widgets)
 #   next                 next wallpaper (widgets follow)
+#   wallpapers           list the wallpaper sets (* = current)
+#   wallpapers NAME|next switch to wallpaper set NAME, or to the next set
 #   layout center|side   move the dot-matrix clock to the centre or the top-right
 set -e
 G=$HOME/.config/conky/Ghibli
@@ -23,8 +25,11 @@ case "${1:-}" in
     echo "Ghibli look applied" ;;
   next)
     "$HOME/.local/bin/ghibli-wallpaper" next ;;
+  wallpapers)
+    if [ -n "${2:-}" ]; then exec "$HOME/.local/bin/ghibli-wallpaper" set "$2"
+    else exec "$HOME/.local/bin/ghibli-wallpaper" sets; fi ;;
   layout)
     case "${2:-}" in center|side) echo "$2" > "$G/layout"; "$G/start.sh"; echo "Clock layout: $2" ;;
       *) echo "usage: theme-switch layout {center|side}"; exit 1 ;; esac ;;
-  *) echo "usage: theme-switch {ghibli|next|layout center|side}"; exit 1 ;;
+  *) echo "usage: theme-switch {ghibli|next|wallpapers [NAME|next]|layout center|side}"; exit 1 ;;
 esac

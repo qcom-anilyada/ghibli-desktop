@@ -1,17 +1,87 @@
 #!/usr/bin/env bash
-# ghibli-wallpaper: next | loop [minutes]   (cycles ~/Pictures/wallpapers/ghibli)
-DIR=$HOME/Pictures/wallpapers/ghibli
-IDX=$HOME/.cache/ghibli-wallpaper.idx
+# ghibli-wallpaper: the Ghibli wallpaper rotation, in sets
+#   next             next wallpaper of the current set (the default command)
+#   loop [minutes]   show the next wallpaper every N minutes (30) until the desktop session ends
+#   sets             list the wallpaper sets; * marks the current one
+#   set NAME         switch to set NAME and show one of its wallpapers
+#   set next         switch to the set after the current one (in the order of `sets`)
+#   current          print the current set and wallpaper
+# A set is any folder of .jpg/.png files under ~/Pictures/wallpapers/. The current set is kept in
+# ~/.config/ghibli/wallpaper-set (read on every change, so a running loop follows a switch);
+# without that file, or if it names a set that is gone, the set is "ghibli".
+BASE=$HOME/Pictures/wallpapers
+CONF=$HOME/.config/ghibli/wallpaper-set
+DEFAULT=ghibli
+
+valid() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+images() { ls "$BASE/$1"/*.jpg "$BASE/$1"/*.jpeg "$BASE/$1"/*.png 2>/dev/null | sort; }
+names() {  # sets that have at least one image
+  local d
+  for d in "$BASE"/*/; do
+    d=${d%/}; d=${d##*/}
+    valid "$d" && [ -n "$(images "$d")" ] && echo "$d"
+  done
+}
+cur() {
+  local s
+  s=$(head -c 256 "$CONF" 2>/dev/null | head -n 1 | tr -d '[:space:]')
+  if [ -n "$s" ] && valid "$s" && [ -n "$(images "$s")" ]; then echo "$s"
+  else
+    [ -n "$s" ] && echo "wallpaper set '$s' not found, using $DEFAULT" >&2
+    echo "$DEFAULT"
+  fi
+}
+idxfile() {  # where we are in a set; the default set keeps the pre-sets file name
+  if [ "$1" = "$DEFAULT" ]; then echo "$HOME/.cache/ghibli-wallpaper.idx"
+  else echo "$HOME/.cache/ghibli-wallpaper.$1.idx"; fi
+}
 next() {
-  mapfile -t W < <(ls "$DIR"/*.jpg "$DIR"/*.png 2>/dev/null | sort)
-  [ ${#W[@]} -gt 0 ] || { echo "no wallpapers in $DIR"; return 1; }
-  i=$(( ( $(cat "$IDX" 2>/dev/null || echo -1) + 1 ) % ${#W[@]} ))
-  echo "$i" > "$IDX"
+  local s f i
+  s=${1:-$(cur)}
+  mapfile -t W < <(images "$s")
+  [ ${#W[@]} -gt 0 ] || { echo "no wallpapers in $BASE/$s"; return 1; }
+  f=$(idxfile "$s"); mkdir -p "${f%/*}"
+  i=$(cat "$f" 2>/dev/null); [[ $i =~ ^[0-9]+$ ]] || i=-1
+  i=$(( (i + 1) % ${#W[@]} ))
+  echo "$i" > "$f"
   gsettings set org.mate.background picture-options zoom
   gsettings set org.mate.background picture-filename "${W[$i]}"
 }
+setset() {
+  local s=$1 c all i
+  if [ "$s" = next ]; then
+    c=$(cur 2>/dev/null); mapfile -t all < <(names)
+    [ ${#all[@]} -gt 0 ] || { echo "no wallpaper sets in $BASE"; return 1; }
+    s=${all[0]}
+    for i in "${!all[@]}"; do
+      [ "${all[$i]}" = "$c" ] && { s=${all[$(( (i + 1) % ${#all[@]} ))]}; break; }
+    done
+  fi
+  if ! valid "$s" || [ -z "$(images "$s")" ]; then
+    echo "no wallpaper set '$s' (folders with .jpg/.png files in $BASE):"; names | sed 's/^/  /'
+    return 1
+  fi
+  mkdir -p "${CONF%/*}"
+  echo "$s" > "$CONF.tmp" && mv -f "$CONF.tmp" "$CONF" || return 1
+  echo "wallpaper set: $s"
+  next "$s"
+}
+
 case "${1:-next}" in
   next) next ;;
+  sets|list)
+    c=$(cur 2>/dev/null); found=0
+    while read -r s; do
+      found=1
+      printf '%s %-24s %3d wallpapers\n' "$([ "$s" = "$c" ] && echo '*' || echo ' ')" "$s" "$(images "$s" | wc -l)"
+    done < <(names)
+    [ $found = 1 ] || echo "no wallpaper sets in $BASE" ;;
+  set)
+    [ -n "${2:-}" ] || { echo "usage: ghibli-wallpaper set NAME|next   (see: ghibli-wallpaper sets)"; exit 1; }
+    setset "$2" ;;
+  current)
+    echo "set:       $(cur)"
+    echo "wallpaper: $(gsettings get org.mate.background picture-filename 2>/dev/null | tr -d "'")" ;;
   loop) # one loop per X display, ending with its desktop session. The lock is kept out of $HOME:
         # a shared (NFS) home would let a loop left over from an old session block the new one.
         d=${DISPLAY##*:}; d=${d%%.*}; d=${d:-0}
@@ -27,5 +97,5 @@ case "${1:-next}" in
           [ $t -ge $every ] && { next; t=0; }
           sleep 10; t=$(( t + 10 ))
         done ;;
-  *) echo "usage: ghibli-wallpaper {next|loop [minutes]}"; exit 1 ;;
+  *) echo "usage: ghibli-wallpaper {next|loop [minutes]|sets|set NAME|set next|current}"; exit 1 ;;
 esac

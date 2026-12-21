@@ -1,0 +1,12 @@
+# Wallpaper set "ghibli-night": Ghibli-style images in their original colours, picked to be dark and calm
+# behind the widgets. install.sh downloads them and only downscales the big ones (wallpapers/fit.py).
+# The images are not redistributed here; they belong to their artists / rights holders (see THIRD_PARTY.md).
+# name                  sha256-of-source                                                  url
+01-lantern-depths     4205d21bb7c8f35cdbc1bb20f12782ee2b629a44e0d47d47530377316d474654  https://w.wallhaven.cc/full/5g/wallhaven-5g3pl8.jpg
+02-kiki-night-city    7e3739b5abd2c718822a7f5b97c6baf05e73707f7e2d4d0aefa207bbc2dd4877  https://w.wallhaven.cc/full/r2/wallhaven-r2oy3w.jpg
+03-totoro-tree-night  1983a535beed31ec4d9568b1a8cc4337e31a6b3da375902a4e9b0e71ba43ca2b  https://w.wallhaven.cc/full/x8/wallhaven-x8oxez.png
+04-misty-fields       1ee6580a8d31a7db4532e2e465abfe771b2b3e745fc1f6405c4feb69d696707e  https://w.wallhaven.cc/full/we/wallhaven-weqzzr.png
+05-hotel-dusk         c4c87e356802ef358362c6bf9e35c89c042919c0392ee0cacf1f075b79a3e8a6  https://w.wallhaven.cc/full/r7/wallhaven-r7rrp7.png
+06-garden-night       90cfdc1ef38eb2f23e56aae5cb984d1a24a410d99c0c64ec78ade0d99a236c3f  https://w.wallhaven.cc/full/d5/wallhaven-d5987g.png
+07-totoro-moon        98eafa47e3252c1d913c501f39543d7181b459b5cba1714055f53747163d0c49  https://w.wallhaven.cc/full/4y/wallhaven-4ygx17.jpg
+08-totoro-minimal     6865051645033ab069aeec0f4f57e5e444f1fe85ced1298fab8deab27ef84892  https://w.wallhaven.cc/full/4d/wallhaven-4dp5zo.png
