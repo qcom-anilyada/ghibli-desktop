@@ -1687,6 +1687,13 @@ def run():
 def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ''
+    if cmd in ('start', 'watch', 'run', 'restart'):
+        # Apps launched from the dock inherit its working directory (a new terminal opens there),
+        # so don't keep whatever directory the dock happened to be started from.
+        try:
+            os.chdir(HOME)
+        except OSError:
+            pass
     if cmd in ('start', 'watch'):   # 'watch': old autostart entry
         supervise()
     elif cmd == 'run':
