@@ -10,6 +10,7 @@ A calm, Nord-coloured, Studio-Ghibli-style look for the **MATE** desktop on Ubun
   - each card is clickable and scrollable and has its own show/hide toggle.
 - **Task dock:** a centred dock in the bottom bar.
   - It has pinned apps and dots for open windows.
+  - Each workspace has its own set of open apps, and a switcher at the end of the dock shows (and renames) the workspaces.
   - Minimised windows go into their icon with a "genie into the lamp" animation.
 - **Themes:** Nordic GTK theme, Tela-circle (nord) icons and the Bibata cursor. Window borders are easy to grab for resizing.
 - **Select-to-copy:** selecting text copies it, and it pastes with Ctrl+V or a middle click.
@@ -53,6 +54,7 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
 | `theme-switch layout side` / `center` | move the clock to the top-right / the centre |
 | `theme-switch ghibli` | re-apply the whole look (e.g. after changing themes) |
 | `ghibli-dock add firefox` / `remove firefox` / `list` | pin, unpin or list the dock apps (right-clicking an icon works too) |
+| `ghibli-dock workspaces` / `rename 2 "Research"` | list the workspaces / name one (`rename 2` with no name clears it). Right-clicking a workspace in the dock does the same. |
 | `ghibli-dock restart` / `stop` | restart or stop the dock on this display (it restarts itself if it ever crashes) |
 | `~/.config/conky/Ghibli/start.sh off weather` | hide a conky widget (`weather`, `clock`, `calendar`). The toggles on the desktop do the same. |
 
@@ -63,6 +65,12 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
   - middle click opens a new window;
   - right click shows the window list and the pin/unpin options;
   - drag an icon to reorder.
+- **Workspaces:**
+  - every workspace has its own dock: the pinned apps are the same everywhere, but the dots, previews and running apps only count the windows on the current workspace. Windows set to show on all workspaces appear on each one. Clicking a pinned app that is only open on another workspace opens a new window here;
+  - the pills at the end of the dock are the workspaces (`2 · Research` once named). Click or scroll on them to switch, and right-click one to rename it or to bring its windows here. A dot under a pill means that workspace has windows;
+  - to move windows: right-click an icon and choose *Move to workspace*, right-click a window preview, or drag a preview onto a pill. The icon menu also lists the app's windows on the other workspaces, with *Go to workspace…* and *Move here*;
+  - the names are Marco's own workspace names, so they also show in its Ctrl+Alt+arrow switcher. Ctrl+Shift+Alt+arrow still moves the focused window;
+  - in `dock.json`, `"workspaces": "all"` brings back one dock showing every workspace's windows, and `"switcher": false` hides the pills.
 - **Wallpapers:**
   - put your own `.jpg`/`.png` files into a set's folder (e.g. `~/Pictures/wallpapers/ghibli/`) and they join its rotation;
   - any new folder of images in `~/Pictures/wallpapers/` is a new set: `theme-switch wallpapers` lists it, and `theme-switch wallpapers FOLDER` switches to it;

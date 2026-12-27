@@ -8,15 +8,25 @@
   ghibli-dock add <app>      pin an app (matched by .desktop name, e.g. vlc, calc, firefox)
   ghibli-dock remove <app>   unpin an app
   ghibli-dock list           show the pinned apps in order
+  ghibli-dock workspaces     list the workspaces with their names
+  ghibli-dock rename N NAME  name workspace N (no NAME: back to just its number)
 
+Each workspace has its own dock: the pinned apps are the same everywhere, but the dots, previews
+and running apps are only the windows on the current workspace (sticky windows show everywhere).
 In the dock:
   left click     open the app / bring its window up / minimise it if it is already in front
                  (several windows: shows their previews, click one to bring it up)
   hover an icon  previews of its open windows: click to bring one up, × or middle click closes it
   middle click   new window
-  right click    window list, New window, Keep in dock / Remove from dock, Close all
+  right click    window list, Move to workspace, its windows on other workspaces (go there /
+                 move here), New window, Keep in dock / Remove from dock, Close all
   drag an icon   reorder;  drop an app from the menu onto the dock to pin it
-Dots under an icon = open windows (teal = focused app, ring = minimised).
+  previews       right click: move that window to another workspace;  drag one onto a workspace
+                 in the switcher to move it there
+  switcher       (the numbered pills at the end) click or scroll to switch workspace;
+                 right click: rename, move its windows here
+Dots under an icon = open windows (teal = focused app, ring = minimised); under a workspace = it has windows.
+dock.json: "workspaces": "all" shows every workspace's windows again, "switcher": false hides the pills.
 """
 import fcntl, glob, json, os, re, subprocess, sys, time
 
@@ -137,6 +147,62 @@ def cli_remove(q):
 def cli_list():
     for i, e in enumerate(load_conf()['pinned'], 1):
         print(f'{i:2}. {app_name(entry_path(e)):28} {e}')
+
+
+# ---------- workspace names
+# Marco keeps the names in gsettings (WS_SCHEMA name-1 .. name-36, '' = its default "Workspace N")
+# and mirrors them into _NET_DESKTOP_NAMES. Everything that shows a workspace (the dock's switcher,
+# its tooltips and menus, the rename dialog, this CLI) goes through ws_label(), so it reads the same
+# everywhere.
+WS_SCHEMA = 'org.mate.Marco.workspace-names'
+WS_NAME_MAX = 36
+
+
+def ws_label(n, name):
+    """Workspace number n (1-based) + its user-given name: '2 · Research', or '2' when unnamed."""
+    name = ' '.join((name or '').split())
+    return f'{n} · {name}' if name else str(n)
+
+
+def gsettings(*args):
+    try:
+        r = subprocess.run(['gsettings', *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def gv_string(s):
+    """GVariant text for a string; a plain argument would be parsed (e.g. 1 / true) and rejected."""
+    return "'" + s.replace('\\', '\\\\').replace("'", "\\'") + "'"
+
+
+def gv_unquote(v):
+    import ast
+    try:
+        return ast.literal_eval(v) if v and v[0] in '\'"' else (v or '')
+    except (ValueError, SyntaxError):
+        return v
+
+
+def cli_workspaces():
+    count = gsettings('get', 'org.mate.Marco.general', 'num-workspaces')
+    if count is None:
+        sys.exit('cannot read the workspace settings (is MATE / Marco installed?)')
+    for n in range(1, min(int(count), WS_NAME_MAX) + 1):
+        print(ws_label(n, gv_unquote(gsettings('get', WS_SCHEMA, f'name-{n}'))))
+
+
+def cli_rename(a):
+    if not a or not a[0].isdigit():
+        sys.exit('usage: ghibli-dock rename N [NAME]   (no NAME = back to the default)')
+    n, name = int(a[0]), ' '.join(' '.join(a[1:]).split())
+    count = int(gsettings('get', 'org.mate.Marco.general', 'num-workspaces') or 0)
+    if not 1 <= n <= min(count, WS_NAME_MAX):
+        sys.exit(f'there is no workspace {n} (there are {count})')
+    if gsettings('set', WS_SCHEMA, f'name-{n}', gv_string(name)) is None:
+        sys.exit('could not save the name')
+    print(f'workspace {ws_label(n, name)}' if name else f'workspace {n}: default name')
 
 
 # ---------------------------------------------------------------- the dock
@@ -341,6 +407,8 @@ def run():
     spec.loader.exec_module(layout)
 
     SLOT, ICON, PAD, SEP = 44, 28, 10, 14
+    WS_H, WS_GAP = 22, 4    # workspace switcher pills
+    NIGHT = (0.180, 0.204, 0.251)
     TEAL, SNOW = (0.533, 0.753, 0.816), (0.847, 0.871, 0.914)
     GENIE_MS, BAND = 560, 4
     REV_START = 0.75        # restore begins with the lamp tip already out of the icon (1.0 = hidden for ~0.2 s)
@@ -402,7 +470,8 @@ def run():
     class Entry:
         def __init__(self, key, info=None, pinned=False):
             self.key, self.info, self.pinned = key, info, pinned
-            self.windows = []          # Wnck.Window, in opening order
+            self.windows = []          # Wnck.Window on the current workspace (or sticky), in opening order
+            self.elsewhere = []        # its windows on the other workspaces (pinned apps only)
             self.launch_until = 0
             self.pix = None
             self.name = info.get_display_name() if info else key[3:]
@@ -533,6 +602,7 @@ def run():
             self.dock, self.entry, self.cells, self.rect = dock, None, [], None
             self.shown, self.hot, self.on_x, self.press = False, -1, False, None
             self.poll_t, self.out_since, self.sticky = None, None, None
+            self.dragging, self.drag_from, self.menu_open = None, None, False
             w = self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
             w.set_app_paintable(True)
             da = self.area = Gtk.DrawingArea()
@@ -620,7 +690,7 @@ def run():
             (dx, dy), dw = d.pos, d.width()
             inside = ((px <= x < px + pw and py <= y < dy) or         # previews + the gap below them
                       (dx <= x < dx + dw and dy <= y < dy + d.h))      # the dock
-            if inside or (self.sticky is not None and p == self.sticky):
+            if inside or self.busy() or (self.sticky is not None and p == self.sticky):
                 self.out_since = None
                 return True
             self.sticky = None
@@ -633,7 +703,12 @@ def run():
                 return False
             return True
 
+        def busy(self):
+            """A thumbnail is being dragged or its menu is open: stay up, whatever the pointer does."""
+            return self.dragging is not None or self.menu_open
+
         def hide(self):
+            self.end_drag()
             if not self.shown:
                 return
             self.shown, self.entry, self.press = False, None, None
@@ -741,6 +816,18 @@ def run():
         def on_motion(self, widget, ev):
             self.dock.cancel_hide()
             self.sticky = None
+            p = self.press
+            if p and p[1] == 1 and 0 <= p[0][0] < len(self.cells) and not p[0][1] and self.drag_from:
+                if self.dragging is None and math.hypot(ev.x_root - self.drag_from[0],
+                                                        ev.y_root - self.drag_from[1]) > 8:
+                    self.dragging = self.cells[p[0][0]][0]
+                    gw = self.win.get_window()
+                    if gw:
+                        gw.set_cursor(Gdk.Cursor.new_from_name(gw.get_display(), 'grabbing'))
+                    dbg('preview drag', self.dragging.get_xid())
+                if self.dragging is not None:
+                    self.drag_to(ev.x_root, ev.y_root)
+                    return True
             i, onx = self.cell_at(ev.x, ev.y)
             if (i, onx) != (self.hot, self.on_x):
                 self.hot, self.on_x = i, onx
@@ -757,12 +844,65 @@ def run():
                 self.dock.schedule_hide()
             return False
 
+        # ---------- drag a thumbnail onto a workspace in the dock's switcher to move the window there
+        # The press gives us an implicit pointer grab, so motion and release keep coming here while
+        # the pointer is over the dock (the dock forwards them too, in case they land there).
+        def drag_to(self, xr, yr):
+            self.dock.set_drop(self.dock.ws_at_root(xr, yr))
+
+        def finish_drag(self, xr, yr):
+            win, d = self.dragging, self.dock
+            j = d.ws_at_root(xr, yr)
+            self.end_drag()
+            self.press = None
+            cells = d.ws_cells()
+            if win is not None and 0 <= j < len(cells):
+                ws = cells[j][0]
+                if win.is_pinned() or not win.is_on_workspace(ws):
+                    d.move_win(win, ws)
+
+        def end_drag(self):
+            if self.dragging is None:
+                return
+            self.dragging, self.drag_from = None, None
+            gw = self.win.get_window()
+            if gw:
+                gw.set_cursor(None)
+            self.dock.set_drop(-1)
+
+        def win_menu(self, win, ev):
+            """Right click on a thumbnail: move this one window to another workspace, or close it."""
+            d = self.dock
+            m = Gtk.Menu()
+            sub = d.ws_submenu(d.other_workspaces(), lambda ws: d.move_win(win, ws))
+            if sub is not None:
+                it = Gtk.MenuItem(label='Move to workspace')
+                it.set_submenu(sub)
+                m.append(it)
+                m.append(Gtk.SeparatorMenuItem())
+            it = Gtk.MenuItem(label='Close window')
+            it.connect('activate', lambda *_: win.close(d.server_time()))
+            m.append(it)
+
+            def closed(*_):
+                self.menu_open = False     # poll() closes us once the pointer stays away
+            m.connect('deactivate', closed)
+            self.menu_open = True
+            m.show_all()
+            m.attach_to_widget(self.area, None)
+            m.popup_at_pointer(ev)
+            self._menu = m
+
         def on_press(self, widget, ev):
             if ev.type == Gdk.EventType.BUTTON_PRESS:
                 self.press = (self.cell_at(ev.x, ev.y), ev.button)
+                self.drag_from = (ev.x_root, ev.y_root) if ev.button == 1 else None
             return True
 
         def on_release(self, widget, ev):
+            if self.dragging is not None:
+                self.finish_drag(ev.x_root, ev.y_root)
+                return True
             press, self.press = self.press, None
             (i, onx) = self.cell_at(ev.x, ev.y)
             if not press or press[0][0] != i or press[1] != ev.button or i < 0:
@@ -776,6 +916,8 @@ def run():
                 dbg('preview pick', win.get_xid())
                 self.hide()
                 d.bring(win)
+            elif ev.button == 3:
+                self.win_menu(win, ev)
             return True
 
     class Dock:
@@ -800,6 +942,20 @@ def run():
             self.drag = False
             self.bg = None
             self.h = 40
+            self.wsl = []              # switcher pills: (Wnck.Workspace, label, width)
+            self.ws_count = {}         # workspace number -> windows on it (sticky ones not counted)
+            self.ws_hover = self.ws_drop = -1
+            self.ws_press = None
+            self.ecache = {}           # key -> (info, pix) of unpinned apps not shown on this workspace
+            self.rebuild_t = None
+            self.ws_font = Pango.FontDescription.from_string('Sans Bold 9')
+            try:                       # workspace names, as Marco stores them
+                if not have_schema(WS_SCHEMA):
+                    raise LookupError
+                self.wsn = Gio.Settings.new(WS_SCHEMA)
+                self.wsn.connect('changed', lambda *_: self.names_changed())
+            except Exception:
+                self.wsn = None
             try:                       # bar height: read once, then follow changes (no subprocess per rebuild)
                 if not have_schema('org.mate.panel.toplevel'):
                     raise LookupError
@@ -834,8 +990,10 @@ def run():
             w.set_app_paintable(True)
             da = self.area = Gtk.DrawingArea()
             da.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
-                          Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+                          Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK |
+                          Gdk.EventMask.SCROLL_MASK)
             da.connect('draw', self.draw)
+            da.connect('scroll-event', self.on_scroll)
             da.connect('button-press-event', self.on_press)
             da.connect('button-release-event', self.on_release)
             da.connect('motion-notify-event', self.on_motion)
@@ -854,6 +1012,11 @@ def run():
             self.scr.connect('window-closed', self.on_closed)
             self.scr.connect('active-window-changed', self.on_active)
             self.scr.connect('window-stacking-changed', lambda *_: self.keep_on_top())
+            self.scr.connect('active-workspace-changed', self.on_workspace)
+            self.scr.connect('workspace-created', lambda s, ws: self.hook_ws(ws) or self.queue_rebuild())
+            self.scr.connect('workspace-destroyed', lambda *_: self.queue_rebuild())
+            for ws in self.scr.get_workspaces():
+                self.hook_ws(ws)
             for win in self.scr.get_windows():
                 self.track(win, False)
             self.rebuild()
@@ -903,6 +1066,7 @@ def run():
             self.clear_icon_geometry(win)
             win.connect('state-changed', self.on_state)
             win.connect('geometry-changed', self.on_geometry)
+            win.connect('workspace-changed', lambda *_: self.queue_rebuild())
             if new:
                 self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
                 self.rebuild()
@@ -925,6 +1089,182 @@ def run():
             self.thumbs.pop(win.get_xid(), None)
             self.rebuild()
 
+        # ---------- workspaces
+        def here(self, win, ws):
+            """Does win belong in the dock on workspace ws? (dock.json "workspaces": "all" = every window)"""
+            if ws is None or self.conf.get('workspaces', 'current') == 'all':
+                return True
+            return win.get_workspace() is None or win.is_on_workspace(ws)   # sticky: on all of them
+
+        def hook_ws(self, ws):
+            ws.connect('name-changed', lambda *_: self.names_changed())
+
+        def queue_rebuild(self):
+            """Coalesce bursts (moving all windows, a workspace switch) into one rebuild."""
+            if not self.rebuild_t:
+                self.rebuild_t = GLib.idle_add(self.idle_rebuild)
+
+        def idle_rebuild(self):
+            self.rebuild_t = None
+            self.rebuild()
+            return False
+
+        def names_changed(self):
+            self.refresh_ws()
+            self.place()
+            self.area.queue_draw()
+
+        def ws_custom(self, ws):
+            """The name the user gave ws ('' if none). Marco's gsettings are the source of truth;
+            without them, whatever the WM reports unless it is its default "Workspace N"."""
+            n = ws.get_number() + 1
+            if self.wsn is not None and n <= WS_NAME_MAX:
+                try:
+                    return ' '.join(self.wsn.get_string(f'name-{n}').split())
+                except Exception:
+                    pass
+            name = ' '.join((ws.get_name() or '').split())
+            return '' if re.fullmatch(r'Workspace \d+', name) else name
+
+        def ws_title(self, ws):
+            """How a workspace is called everywhere in the dock: '2 · Research' or '2'."""
+            return ws_label(ws.get_number() + 1, self.ws_custom(ws))
+
+        def set_ws_name(self, ws, name):
+            name = ' '.join((name or '').split())
+            n = ws.get_number() + 1
+            dbg('rename workspace', n, repr(name))
+            if self.wsn is not None and n <= WS_NAME_MAX:
+                self.wsn.set_string(f'name-{n}', name)    # Marco updates _NET_DESKTOP_NAMES from it
+            else:
+                ws.change_name(name or f'Workspace {n}')
+                self.names_changed()
+
+        def other_workspaces(self):
+            act = self.scr.get_active_workspace()
+            return [ws for ws in self.scr.get_workspaces() if ws != act]
+
+        def ws_windows(self, ws):
+            """Our tracked windows that live on ws (not sticky ones)."""
+            return [w for w in self.scr.get_windows()
+                    if w.get_xid() in self.wkey and not w.is_pinned() and w.get_workspace() == ws]
+
+        def move_win(self, win, ws):
+            dbg('move', win.get_xid(), 'to workspace', ws.get_number())
+            self.intent.pop(win.get_xid(), None)
+            if win.is_pinned():            # on all workspaces: Marco would ignore the move otherwise
+                win.unpin()
+            win.move_to_workspace(ws)      # Wnck tells us via workspace-changed -> rebuild
+
+        def move_here(self, win):
+            """Pull a window from another workspace onto this one and bring it up. Marco handles the
+            requests in order, so the activation finds it here already (no workspace switch)."""
+            act = self.scr.get_active_workspace()
+            if act is None:
+                return
+            self.move_win(win, act)
+            t = self.server_time()
+            if win.is_minimized():
+                self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
+                win.unminimize(t)
+            self.intent[win.get_xid()] = ('shown', time.monotonic())
+            win.activate(t)
+
+        def activate_ws(self, ws):
+            if ws is not None and ws != self.scr.get_active_workspace():
+                ws.activate(self.server_time())
+
+        def on_workspace(self, scr, prev):
+            act = scr.get_active_workspace()
+            dbg('workspace', prev and prev.get_number(), '->', act and act.get_number())
+            self.hide_preview()
+            self.hover = -1
+            self.rebuild()
+
+        def ws_submenu(self, wss, fn):
+            """A submenu with one item per workspace in wss, calling fn(ws); None if wss is empty."""
+            if not wss:
+                return None
+            sub = Gtk.Menu()
+            for ws in wss:
+                n = self.ws_count.get(ws.get_number(), 0)
+                it = Gtk.MenuItem(label=self.ws_title(ws) + (f'   ({n})' if n else ''))
+                it.connect('activate', lambda _i, w=ws: fn(w))
+                sub.append(it)
+            return sub
+
+        def ws_menu(self, ws, ev):
+            m = Gtk.Menu()
+            act = self.scr.get_active_workspace()
+            if ws != act:
+                it = Gtk.MenuItem(label=f'Switch to workspace {self.ws_title(ws)}')
+                it.connect('activate', lambda *_: self.activate_ws(ws))
+                m.append(it)
+                wins = self.ws_windows(ws)
+                if wins:
+                    it = Gtk.MenuItem(label='Move its windows here' if len(wins) > 1 else 'Move its window here')
+                    it.connect('activate', lambda *_: [self.move_win(w, act) for w in self.ws_windows(ws)])
+                    m.append(it)
+                m.append(Gtk.SeparatorMenuItem())
+            it = Gtk.MenuItem(label='Rename…')
+            it.connect('activate', lambda *_: self.rename_dialog(ws))
+            m.append(it)
+            if self.ws_custom(ws):
+                it = Gtk.MenuItem(label=f'Reset name (back to {ws.get_number() + 1})')
+                it.connect('activate', lambda *_: self.set_ws_name(ws, ''))
+                m.append(it)
+            m.show_all()
+            m.attach_to_widget(self.area, None)
+            m.popup_at_pointer(ev)
+            self._menu = m
+
+        def rename_dialog(self, ws):
+            n = ws.get_number() + 1
+            dlg = Gtk.Dialog(title=f'Rename workspace {n}')
+            dlg.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Rename', Gtk.ResponseType.OK)
+            dlg.set_default_response(Gtk.ResponseType.OK)
+            dlg.set_keep_above(True)
+            dlg.set_position(Gtk.WindowPosition.MOUSE)
+            dlg.set_resizable(False)
+            box = dlg.get_content_area()
+            box.set_spacing(8)
+            for side in ('top', 'bottom', 'start', 'end'):
+                getattr(box, 'set_margin_' + side)(12)
+            lbl = Gtk.Label(label=f'Name for workspace {n} (leave empty for none):', xalign=0)
+            ent = Gtk.Entry()
+            ent.set_text(self.ws_custom(ws))
+            ent.set_placeholder_text('e.g. Research, Mail, Project X')
+            ent.set_activates_default(True)
+            ent.set_width_chars(28)
+            box.add(lbl)
+            box.add(ent)
+
+            def done(d, resp):
+                if resp == Gtk.ResponseType.OK:
+                    self.set_ws_name(ws, ent.get_text())
+                d.destroy()
+            dlg.connect('response', done)
+            dlg.show_all()
+            dlg.present_with_time(self.server_time())
+
+        def refresh_ws(self):
+            """Labels and widths of the switcher pills. Widths depend on names only, so switching
+            workspaces never resizes (or moves) the dock."""
+            wss = self.scr.get_workspaces()
+            if self.conf.get('switcher', True) is False or len(wss) < 2:
+                self.wsl = []
+                return
+            out = []
+            for ws in wss:
+                n, name = ws.get_number() + 1, self.ws_custom(ws)
+                if len(name) > 14:
+                    name = name[:13].rstrip() + '…'
+                label = ws_label(n, name)
+                lay = self.area.create_pango_layout(label)
+                lay.set_font_description(self.ws_font)
+                out.append((ws, label, max(WS_H + 2, lay.get_pixel_size()[0] + 16)))
+            self.wsl = out
+
         def rebuild(self):
             old = {e.key: e for e in self.entries}
             ents = []
@@ -945,19 +1285,33 @@ def run():
                 ents.append(e)
             keys = {e.key for e in ents}
             byxid = {w.get_xid(): w for w in self.scr.get_windows()}
+            act = self.scr.get_active_workspace()
             for e in ents:
-                e.windows = []
+                e.windows, e.elsewhere = [], []
             extra = {}
+            self.ws_count = {}
             for xid, k in self.wkey.items():
                 win = byxid.get(xid)
                 if win is None:
                     continue
+                ws = win.get_workspace()
+                if ws is not None and not win.is_pinned():
+                    self.ws_count[ws.get_number()] = self.ws_count.get(ws.get_number(), 0) + 1
+                local = self.here(win, act)
                 if k in keys:
                     target = next(e for e in ents if e.key == k)
+                    if not local:
+                        target.elsewhere.append(win)
+                        continue
+                elif not local:
+                    continue               # an unpinned app open elsewhere only: not on this dock
                 else:
                     target = extra.get(k)
                     if target is None:
                         prev = old.get(k)
+                        if prev is None and k in self.ecache:      # back on its workspace
+                            prev = Entry(k, self.ecache[k][0], False)
+                            prev.pix = self.ecache[k][1]
                         info = prev.info if prev else None
                         if info is None and not k.startswith('wm:'):
                             try:
@@ -970,10 +1324,18 @@ def run():
                 target.windows.append(win)
             for e in ents + list(extra.values()):
                 e.windows.sort(key=lambda w: w.get_xid())
+                e.elsewhere.sort(key=lambda w: w.get_xid())
                 if e.windows:
                     e.launch_until = 0
+            live = set(self.wkey.values())
+            for e in old.values():
+                if not e.pinned and e.key not in extra:
+                    self.ecache[e.key] = (e.info, e.pix)
+            for k in [k for k in self.ecache if k not in live or k in extra]:
+                del self.ecache[k]
             self.entries = ents + list(extra.values())
             self.n_pinned = len(ents)
+            self.refresh_ws()
             self.place()
             self.area.queue_draw()
             if self.pv.shown:              # a window opened/closed while the previews are up
@@ -991,9 +1353,40 @@ def run():
                 x += SEP
             return x
 
-        def width(self):
+        def apps_w(self):
+            """Right edge of the app slots."""
             n = len(self.entries)
-            return 2 * PAD + n * SLOT + (SEP if 0 < self.n_pinned < n else 0)
+            return PAD + n * SLOT + (SEP if 0 < self.n_pinned < n else 0)
+
+        def ws_cells(self):
+            """Switcher pills as (workspace, label, x, w) in dock coordinates, after the apps."""
+            x = self.apps_w() + (SEP if self.entries else 0)
+            out = []
+            for ws, label, w in self.wsl:
+                out.append((ws, label, x, w))
+                x += w + WS_GAP
+            return out
+
+        def ws_at(self, x):
+            for j, (_ws, _l, cx, cw) in enumerate(self.ws_cells()):
+                if cx <= x < cx + cw:
+                    return j
+            return -1
+
+        def ws_at_root(self, xr, yr):
+            x, y = xr - self.pos[0], yr - self.pos[1]
+            return self.ws_at(x) if 0 <= y < self.h else -1
+
+        def set_drop(self, j):
+            if j != self.ws_drop:
+                self.ws_drop = j
+                self.area.queue_draw()
+
+        def width(self):
+            cells = self.ws_cells()
+            if cells:
+                return cells[-1][2] + cells[-1][3] + PAD
+            return self.apps_w() + PAD
 
         def bar_h(self):
             try:
@@ -1159,7 +1552,42 @@ def run():
                             cr.stroke()
                         else:
                             cr.fill()
+            self.draw_switcher(cr)
             return True
+
+        def draw_switcher(self, cr):
+            cells = self.ws_cells()
+            if not cells:
+                return
+            if self.entries:
+                cr.set_source_rgba(*SNOW, 0.18)
+                cr.rectangle(cells[0][2] - SEP // 2 - 1, 10, 1, self.h - 20)
+                cr.fill()
+            act = self.scr.get_active_workspace()
+            y = (self.h - WS_H) // 2 - 2
+            for j, (ws, label, x, w) in enumerate(cells):
+                on = ws == act
+                self.rounded(cr, x + 0.5, y + 0.5, w - 1, WS_H - 1, WS_H / 2 - 1)
+                if on:
+                    cr.set_source_rgba(*TEAL, 0.92)
+                else:
+                    cr.set_source_rgba(*SNOW, 0.24 if j == self.ws_hover else 0.09)
+                cr.fill_preserve() if j == self.ws_drop else cr.fill()
+                if j == self.ws_drop:         # a dragged thumbnail would land here
+                    cr.set_source_rgba(*TEAL, 1.0)
+                    cr.set_line_width(2)
+                    cr.stroke()
+                lay = PangoCairo.create_layout(cr)
+                lay.set_font_description(self.ws_font)
+                lay.set_text(label, -1)
+                tw, th = lay.get_pixel_size()
+                cr.move_to(x + (w - tw) / 2, y + (WS_H - th) / 2)
+                cr.set_source_rgba(*(NIGHT if on else SNOW), 1.0 if on else 0.85)
+                PangoCairo.show_layout(cr, lay)
+                if self.ws_count.get(ws.get_number()):   # something is open there
+                    cr.arc(x + w / 2, self.h - 4.5, 1.8, 0, 2 * math.pi)
+                    cr.set_source_rgba(*(TEAL if on else SNOW), 0.85)
+                    cr.fill()
 
         @staticmethod
         def rounded(cr, x, y, w, h, r):
@@ -1172,6 +1600,13 @@ def run():
 
         # ---------- pointer
         def on_motion(self, widget, ev):
+            if self.pv.dragging is not None:       # a thumbnail drag whose events landed on us
+                self.pv.drag_to(ev.x_root, ev.y_root)
+                return True
+            j = -1 if self.drag else self.ws_at(ev.x)
+            if j != self.ws_hover:
+                self.ws_hover = j
+                widget.queue_draw()
             i = self.slot_at(ev.x)
             if self.press and self.press[0] < self.n_pinned and abs(ev.x - self.press[1]) > 8:
                 self.drag = True
@@ -1194,8 +1629,8 @@ def run():
             return True
 
         def on_leave(self, widget, ev):
-            if self.hover != -1:
-                self.hover = -1
+            if self.hover != -1 or self.ws_hover != -1:
+                self.hover = self.ws_hover = -1
                 widget.queue_draw()
             self.cancel_show()
             if self.pv.shown:
@@ -1239,7 +1674,8 @@ def run():
 
         def hide_timer(self):
             self.pv_hide_t = None
-            self.pv.hide()
+            if not self.pv.busy():         # its menu or a drag is going on: poll() decides later
+                self.pv.hide()
             return False
 
         def cancel_hide(self):
@@ -1353,17 +1789,31 @@ def run():
             if ev.type != Gdk.EventType.BUTTON_PRESS:
                 return True
             i = self.slot_at(ev.x)
-            dbg('press', ev.button, ev.x, 'slot', i)
+            j = self.ws_at(ev.x) if i < 0 else -1
+            dbg('press', ev.button, ev.x, 'slot', i, 'ws', j)
             if ev.button == 1 and i >= 0:
                 self.press, self.drag = (i, ev.x), False
             elif ev.button == 3 and i >= 0:
                 self.hide_preview()
                 self.menu(self.entries[i], ev)
+            elif ev.button == 1 and j >= 0:
+                self.ws_press = j
+            elif ev.button == 3 and j >= 0:
+                self.hide_preview()
+                self.ws_menu(self.ws_cells()[j][0], ev)
             return True
 
         def on_release(self, widget, ev):
+            if self.pv.dragging is not None:
+                self.pv.finish_drag(ev.x_root, ev.y_root)
+                return True
             press, self.press = self.press, None
+            wp, self.ws_press = self.ws_press, None
             dbg('release', ev.button, ev.x, 'press', press, 'drag', self.drag)
+            if ev.button == 1 and wp is not None and not self.drag:
+                if self.ws_at(ev.x) == wp:
+                    self.activate_ws(self.ws_cells()[wp][0])
+                return True
             if self.drag:
                 self.drag = False
                 save_conf(self.conf)
@@ -1385,8 +1835,34 @@ def run():
                 self.launch(e, ev.time)
             return True
 
+        def on_scroll(self, widget, ev):
+            """The wheel over the switcher steps through the workspaces."""
+            if self.ws_at(ev.x) < 0:
+                return False
+            d = ev.direction
+            if d == Gdk.ScrollDirection.SMOOTH:
+                dy = ev.delta_y or ev.delta_x
+                step = 1 if dy > 0 else -1 if dy < 0 else 0
+            else:
+                step = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.LEFT: -1,
+                        Gdk.ScrollDirection.DOWN: 1, Gdk.ScrollDirection.RIGHT: 1}.get(d, 0)
+            wss, act = self.scr.get_workspaces(), self.scr.get_active_workspace()
+            if step and act in wss:
+                k = wss.index(act) + step
+                if 0 <= k < len(wss):
+                    self.activate_ws(wss[k])
+            return True
+
         def on_tooltip(self, widget, x, y, kb, tip):
             i = self.slot_at(x)
+            j = self.ws_at(x) if i < 0 else -1
+            if j >= 0:
+                ws = self.ws_cells()[j][0]
+                n = self.ws_count.get(ws.get_number(), 0)
+                tip.set_text(f'Workspace {self.ws_title(ws)}' +
+                             (f'  ·  {n} window' + ('s' if n != 1 else '') if n else '  ·  empty') +
+                             '\nclick: switch  ·  right click: rename  ·  drop a preview here to move it')
+                return True
             if i < 0:
                 return False
             e = self.entries[i]
@@ -1414,7 +1890,7 @@ def run():
                 c = load_conf()
                 if c != self.conf:
                     self.conf = c
-                    self.rebuild()
+                    self.rebuild()         # also picks up "workspaces" / "switcher" changes
 
         # ---------- actions
         def launch(self, e, ts):
@@ -1422,6 +1898,9 @@ def run():
                 return
             ctx = Gdk.Display.get_default().get_app_launch_context()
             ctx.set_timestamp(ts)
+            ws = self.scr.get_active_workspace()
+            if ws is not None:             # open on this workspace even if the user switches meanwhile
+                ctx.set_desktop(ws.get_number())
             try:
                 if e.info.get_boolean('DBusActivatable'):
                     e.info.launch([], ctx)          # started by D-Bus, inherits nothing from us
@@ -1529,7 +2008,8 @@ def run():
                 show()
 
         def entry_of(self, win):
-            return next((e for e in self.entries if win in e.windows), None)
+            return (next((e for e in self.entries if win in e.windows), None) or
+                    next((e for e in self.entries if win in e.elsewhere), None))
 
         def menu(self, e, ev):
             m = Gtk.Menu()
@@ -1539,7 +2019,36 @@ def run():
                 it = Gtk.MenuItem(label=('◌  ' if win.is_minimized() else '●  ') + title)
                 it.connect('activate', lambda _i, w=win: self.bring(w, Gtk.get_current_event_time()))
                 m.append(it)
-            if e.windows:
+            others = self.other_workspaces()
+            if e.windows and others:
+                wins = list(e.windows)
+                sub = self.ws_submenu(others, lambda ws: [self.move_win(w, ws) for w in wins])
+                it = Gtk.MenuItem(label='Move to workspace' if len(wins) == 1 else 'Move all to workspace')
+                it.set_submenu(sub)
+                m.append(it)
+            if e.elsewhere:
+                if e.windows:
+                    m.append(Gtk.SeparatorMenuItem())
+                hd = Gtk.MenuItem(label='On other workspaces')
+                hd.set_sensitive(False)
+                m.append(hd)
+                for win in sorted(e.elsewhere, key=lambda w: (w.get_workspace().get_number()
+                                                              if w.get_workspace() else -1, w.get_xid())):
+                    title = win.get_name() or e.name
+                    title = (title[:50] + '…') if len(title) > 51 else title
+                    ws = win.get_workspace()
+                    it = Gtk.MenuItem(label=('◌  ' if win.is_minimized() else '○  ') + title +
+                                      (f'   — workspace {self.ws_title(ws)}' if ws else ''))
+                    sub = Gtk.Menu()
+                    go = Gtk.MenuItem(label=f'Go to workspace {self.ws_title(ws)}' if ws else 'Go there')
+                    go.connect('activate', lambda _i, w=win: self.bring(w))
+                    sub.append(go)
+                    here = Gtk.MenuItem(label='Move here')
+                    here.connect('activate', lambda _i, w=win: self.move_here(w))
+                    sub.append(here)
+                    it.set_submenu(sub)
+                    m.append(it)
+            if e.windows or e.elsewhere:
                 m.append(Gtk.SeparatorMenuItem())
             if e.info:
                 it = Gtk.MenuItem(label='New window')
@@ -1706,6 +2215,10 @@ def main():
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif cmd == 'list':
         cli_list()
+    elif cmd in ('workspaces', 'ws'):
+        cli_workspaces()
+    elif cmd == 'rename':
+        cli_rename(a[1:])
     elif cmd == 'add' and len(a) > 1:
         cli_add(' '.join(a[1:]))
     elif cmd in ('remove', 'rm') and len(a) > 1:
