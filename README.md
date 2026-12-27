@@ -122,6 +122,21 @@ wallpapers/          sources.txt / ghibli-night.txt (pinned URLs + sha256), nord
 - **Squares instead of dots in the clock:** the fonts are missing. Run `./install.sh --refresh`.
 - **Black instead of transparent widget backgrounds:** this means the widgets couldn't read the root window background. It can happen if another tool sets the wallpaper. Set the wallpaper with `theme-switch next`.
 
+## Releases
+
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md). Releases are published only when
+you ask for one:
+
+1. Add a section at the top of `CHANGELOG.md`, for example `## v1.1 — 2027-01-10`, with the
+   notes. Commit and push it.
+2. On GitHub, open **Actions → release → Run workflow**, pick the branch (`main`), enter the
+   version (`v1.1`) and run it.
+
+The workflow (`.github/workflows/release.yml`) tags the branch's latest commit with that version
+and publishes the GitHub release, with the changelog section as its notes plus the source
+archives. It stops without publishing anything if the version has no changelog section or is
+already released.
+
 ## Licence
 
 MIT for the scripts (see `LICENSE`). The themes, fonts and wallpapers belong to their authors; see [THIRD_PARTY.md](THIRD_PARTY.md).

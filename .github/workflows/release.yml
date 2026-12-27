@@ -1,0 +1,45 @@
+# Publishes a GitHub release on demand: Actions → release → Run workflow, then enter the version
+# (v1, v1.1, v2 ...). It tags the latest commit of the chosen branch with that version and uses
+# the version's section of CHANGELOG.md ("## v1.1 — date") as the release notes.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. v1.1 (needs a "## v1.1" section in CHANGELOG.md)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version and take its notes from CHANGELOG.md
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+(\.[0-9]+)*$'; then
+            echo "::error::version must look like v1, v1.1 or v1.2.3, not '$VERSION'"
+            exit 1
+          fi
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::error::release $VERSION already exists"
+            exit 1
+          fi
+          awk -v tag="$VERSION" '
+            /^## / { if (found) exit; split($0, h, /[ \t]+/); found = (h[2] == tag); next }
+            found' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no '## $VERSION' section"
+            exit 1
+          fi
+          cat notes.md
+
+      - name: Tag the commit and publish the release
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "Ghibli desktop $VERSION" --notes-file notes.md
