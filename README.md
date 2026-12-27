@@ -10,7 +10,8 @@ A calm, Nord-coloured, Studio-Ghibli-style look for the **MATE** desktop on Ubun
   - each card is clickable and scrollable and has its own show/hide toggle.
 - **Task dock:** a centred dock in the bottom bar.
   - It has pinned apps and dots for open windows.
-  - Each workspace has its own set of open apps, and a switcher at the end of the dock shows (and renames) the workspaces.
+  - Each workspace has its own set of open apps, and a switcher at the end of the dock shows, renames and adds workspaces.
+  - A workspace's apps can be saved under a name and reopened later in one click.
   - Minimised windows go into their icon with a "genie into the lamp" animation.
 - **Themes:** Nordic GTK theme, Tela-circle (nord) icons and the Bibata cursor. Window borders are easy to grab for resizing.
 - **Select-to-copy:** selecting text copies it, and it pastes with Ctrl+V or a middle click.
@@ -55,6 +56,9 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
 | `theme-switch ghibli` | re-apply the whole look (e.g. after changing themes) |
 | `ghibli-dock add firefox` / `remove firefox` / `list` | pin, unpin or list the dock apps (right-clicking an icon works too) |
 | `ghibli-dock workspaces` / `rename 2 "Research"` | list the workspaces / name one (`rename 2` with no name clears it). Right-clicking a workspace in the dock does the same. |
+| `ghibli-dock workspaces add` / `remove` / `count 6` | add a workspace / remove the last one / set how many there are (the **+** at the end of the dock adds one too) |
+| `ghibli-dock save "Research"` / `open "Research"` | save the apps on this workspace / reopen them here (`-w 3`: on workspace 3 instead) |
+| `ghibli-dock saved` / `forget "Research"` | list / delete the saved workspaces |
 | `ghibli-dock restart` / `stop` | restart or stop the dock on this display (it restarts itself if it ever crashes) |
 | `~/.config/conky/Ghibli/start.sh off weather` | hide a conky widget (`weather`, `clock`, `calendar`). The toggles on the desktop do the same. |
 
@@ -70,7 +74,14 @@ Everything goes into your home folder. Nothing system-wide changes except the ap
   - the pills at the end of the dock are the workspaces (`2 · Research` once named). Click or scroll on them to switch, and right-click one to rename it or to bring its windows here. A dot under a pill means that workspace has windows;
   - to move windows: right-click an icon and choose *Move to workspace*, right-click a window preview, or drag a preview onto a pill. The icon menu also lists the app's windows on the other workspaces, with *Go to workspace…* and *Move here*;
   - the names are Marco's own workspace names, so they also show in its Ctrl+Alt+arrow switcher. Ctrl+Shift+Alt+arrow still moves the focused window;
+  - the **+** after the pills adds a workspace (drop a window preview on it to move that window to a new one). Right-click the last workspace to remove it: its windows move to the one before;
   - in `dock.json`, `"workspaces": "all"` brings back one dock showing every workspace's windows, and `"switcher": false` hides the pills.
+- **Saved workspaces:**
+  - right-click a workspace → *Save workspace as…* saves its apps under a name, with each window's size, position and maximised/minimised state;
+  - right-click any workspace → *Open saved here ▸* reopens them all on that workspace in one click (right-click **+** → *New workspace from saved* opens them on a new one). It always opens new windows, and an unnamed workspace takes the saved name;
+  - terminals reopen in the folder they were in (read from the window title that Ubuntu's bash prompt sets), and Caja windows on the folder they showed;
+  - what is inside an app is not saved: terminal history, open files and unsaved text start fresh, and browsers restore their own tabs. Apps without a `.desktop` file can't be reopened and are left out;
+  - they are stored in `~/.config/ghibli/workspaces.json`.
 - **Wallpapers:**
   - put your own `.jpg`/`.png` files into a set's folder (e.g. `~/Pictures/wallpapers/ghibli/`) and they join its rotation;
   - any new folder of images in `~/Pictures/wallpapers/` is a new set: `theme-switch wallpapers` lists it, and `theme-switch wallpapers FOLDER` switches to it;

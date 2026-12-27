@@ -10,6 +10,14 @@
   ghibli-dock list           show the pinned apps in order
   ghibli-dock workspaces     list the workspaces with their names
   ghibli-dock rename N NAME  name workspace N (no NAME: back to just its number)
+  ghibli-dock workspaces add | remove | count N
+                             add a workspace / remove the last one / set how many there are
+  ghibli-dock save NAME [-w N]
+                             save the apps on the current workspace (or workspace N) as NAME
+  ghibli-dock open NAME [-w N]
+                             reopen saved workspace NAME on the current workspace (or on N)
+  ghibli-dock saved          list the saved workspaces
+  ghibli-dock forget NAME    delete a saved workspace
 
 Each workspace has its own dock: the pinned apps are the same everywhere, but the dots, previews
 and running apps are only the windows on the current workspace (sticky windows show everywhere).
@@ -24,7 +32,11 @@ In the dock:
   previews       right click: move that window to another workspace;  drag one onto a workspace
                  in the switcher to move it there
   switcher       (the numbered pills at the end) click or scroll to switch workspace;
-                 right click: rename, move its windows here
+                 right click: rename, move its windows here, save it / open a saved one,
+                 add or remove workspaces.  "+" adds a workspace (drop a preview on it to move
+                 that window to a new one)
+Saved workspaces bring back the apps with their size, position and state, plus the folder of
+terminals and of Caja windows. What is inside an app (tabs, history, open files) is not saved.
 Dots under an icon = open windows (teal = focused app, ring = minimised); under a workspace = it has windows.
 dock.json: "workspaces": "all" shows every workspace's windows again, "switcher": false hides the pills.
 """
@@ -65,6 +77,214 @@ def save_conf(c):
     with open(CONF + '.tmp', 'w') as f:
         json.dump(c, f, indent=1)
     os.replace(CONF + '.tmp', CONF)
+
+
+# ---------- saved workspaces: named sets of windows that reopen in one click
+# {"sets": {name: {"saved": iso time, "screen": [w, h], "windows": [{"app": key, "x", "y", "w", "h",
+#  "max": "none|both|vert|horz", "min": bool, "cwd": dir (terminals), "uri": folder (file manager)}]}}}
+SETS = os.path.join(HOME, '.config/ghibli/workspaces.json')
+SET_NAME_MAX = 40
+
+
+def load_sets():
+    try:
+        with open(SETS) as f:
+            s = json.load(f)
+        if isinstance(s.get('sets'), dict):
+            return s
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {'sets': {}}
+
+
+def save_sets(s):
+    os.makedirs(os.path.dirname(SETS), exist_ok=True)
+    with open(SETS + '.tmp', 'w') as f:
+        json.dump(s, f, indent=1)
+    os.replace(SETS + '.tmp', SETS)
+
+
+def set_name(name):
+    return ' '.join((name or '').split())[:SET_NAME_MAX]
+
+
+def find_set(sets, q):
+    """The saved set called q: exact name first, then case-insensitive, then a unique prefix."""
+    if q in sets:
+        return q
+    ql = q.lower()
+    hit = [n for n in sets if n.lower() == ql] or [n for n in sets if n.lower().startswith(ql)]
+    return hit[0] if len(hit) == 1 else None
+
+
+def cli_saved():
+    sets = load_sets()['sets']
+    if not sets:
+        print('no saved workspaces (right-click a workspace in the dock: Save workspace as…)')
+        return
+    for name in sorted(sets, key=str.lower):
+        s = sets[name]
+        wins = s.get('windows', [])
+        apps = []
+        for w in wins:
+            a = app_name(entry_path(w.get('app', ''))) if not w.get('app', '').startswith('wm:') else w['app'][3:]
+            if a not in apps:
+                apps.append(a)
+        when = (s.get('saved') or '')[:16].replace('T', ' ')
+        print(f'{name:20} {len(wins):2} window{"s" if len(wins) != 1 else " "}  {when:16}  {", ".join(apps)}')
+
+
+def cli_forget(q):
+    s = load_sets()
+    name = find_set(s['sets'], q)
+    if name is None:
+        sys.exit(f'no saved workspace "{q}" (see: ghibli-dock saved)')
+    del s['sets'][name]
+    save_sets(s)
+    print(f'forgot {name}')
+
+
+TERMINALS = {'mate-terminal', 'gnome-terminal', 'xfce4-terminal', 'tilix'}  # all take --working-directory=
+FILE_MANAGERS = {'caja', 'nautilus', 'nemo'}                                # all open a folder URI
+# A terminal's title, as Ubuntu's bash prompt sets it: "user@host: ~/src" (maybe "(chroot)" first)
+TERM_TITLE = re.compile(r'^(?:\([^)]*\)\s*)?[^@\s:]+@[^:\s]+:\s*(.+?)\s*$')
+
+
+def proc_children(pid):
+    kids = []
+    for p in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            with open(f'/proc/{p}/stat') as f:
+                if int(f.read().rpartition(')')[2].split()[1]) == pid:
+                    kids.append(int(p))
+        except (OSError, ValueError, IndexError):
+            pass
+    return kids
+
+
+def term_dir(title, pid=0, exe=''):
+    """The folder a terminal window is in: from its title, else from its only shell."""
+    m = TERM_TITLE.match(title)
+    t = m.group(1) if m else title.strip()
+    if t.startswith(('/', '~')):
+        d = os.path.expanduser(t)
+        if os.path.isabs(d) and os.path.isdir(d):
+            return d
+    ours = False                           # is pid a local process of ours, and this terminal?
+    if pid > 0 and exe:                    # (an X client on another machine has a foreign pid)
+        try:
+            with open(f'/proc/{pid}/comm') as f:
+                comm = f.read().strip()    # at most 15 chars: "gnome-terminal-" for its server
+            ours = bool(comm) and os.stat(f'/proc/{pid}').st_uid == os.getuid() and \
+                (comm.startswith(exe[:15]) or exe.startswith(comm))
+        except OSError:
+            pass
+    kids = proc_children(pid) if ours else []
+    if len(kids) == 1:                     # one tab/window: its shell's folder is the one
+        try:
+            d = os.readlink(f'/proc/{kids[0]}/cwd')
+            return d if os.path.isdir(d) else None
+        except OSError:
+            pass
+    return None
+
+
+def folder_from_title(title):
+    """The folder a file manager window shows. Caja's title is just the folder's name, so look
+    for it where folders usually are, and only answer if exactly one folder fits."""
+    t = title.strip()
+    if t.startswith(('/', '~')):           # a full path in the title
+        d = os.path.expanduser(t)
+        return d if os.path.isdir(d) else None
+    if not t or '/' in t:                  # not a folder name
+        return None
+    user = os.path.basename(HOME)
+    if t in ('Home', 'Home Folder', user, os.environ.get('USER', user)):
+        return HOME
+    marks = []
+    try:
+        with open(os.path.join(HOME, '.config/gtk-3.0/bookmarks')) as f:
+            for line in f:
+                uri, _, label = line.strip().partition(' ')
+                if uri.startswith('file://'):
+                    from urllib.parse import unquote
+                    p = unquote(uri[7:])
+                    if label.strip() == t or os.path.basename(p.rstrip('/')) == t:
+                        marks.append(p)
+    except OSError:
+        pass
+
+    def subdirs(d):
+        try:
+            return [e.path for e in os.scandir(d) if not e.name.startswith('.') and e.is_dir()]
+        except OSError:
+            return []
+    tiers = [marks, [os.path.join(HOME, t)],
+             [os.path.join(d, t) for d in subdirs(HOME)],
+             [os.path.join(d, t) for d in ('/media/' + user, '/run/media/' + user, '/mnt', '/')]]
+    for tier in tiers:
+        hits = sorted({os.path.realpath(p) for p in tier if os.path.isdir(p)})
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            return None                    # ambiguous: better the home folder than the wrong one
+    return None
+
+
+def notify(title, body=''):
+    try:
+        subprocess.Popen(['notify-send', '-a', 'Ghibli dock', '-i', 'view-grid-symbolic', title, body],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        print(title, body, file=sys.stderr)
+
+
+def dock_request(req):
+    """Ask this display's running dock to do something (save / open a set) and print its answer."""
+    lock = try_lock('ghibli-dock')
+    if lock is not None:
+        os.close(lock)
+        sys.exit('the dock is not running on this display (start it with: ghibli-dock start)')
+    req['id'] = '%d-%d' % (os.getpid(), time.time_ns())
+    path, reply = runtime_path('ghibli-dock', 'cmd'), runtime_path('ghibli-dock', 'reply')
+    with open(path + '.tmp', 'w') as f:
+        json.dump(req, f)
+    os.replace(path + '.tmp', path)
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        time.sleep(0.1)
+        try:
+            with open(reply) as f:
+                r = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if r.get('id') == req['id']:
+            print(r.get('msg', ''))
+            sys.exit(0 if r.get('ok') else 1)
+    sys.exit('the dock did not answer (see ~/.cache/ghibli-dock/ for its log)')
+
+
+def cli_set(cmd, a):
+    usage = f'usage: ghibli-dock {cmd} NAME [-w N]   (N: workspace number, default: the current one)'
+    ws, rest = None, []
+    it = iter(a)
+    for x in it:
+        if x in ('-w', '--workspace'):
+            v = next(it, '')
+            if not v.isdigit():
+                sys.exit(usage)
+            ws = int(v)
+        else:
+            rest.append(x)
+    name = set_name(' '.join(rest))
+    if not name:
+        sys.exit(usage)
+    if cmd == 'open':
+        found = find_set(load_sets()['sets'], name)
+        if found is None:
+            sys.exit(f'no saved workspace "{name}" (see: ghibli-dock saved)')
+        name = found
+    dock_request({'cmd': cmd, 'name': name, 'ws': ws})
 
 
 def app_name(path):
@@ -193,6 +413,34 @@ def cli_workspaces():
         print(ws_label(n, gv_unquote(gsettings('get', WS_SCHEMA, f'name-{n}'))))
 
 
+def ws_count_cli():
+    count = gsettings('get', 'org.mate.Marco.general', 'num-workspaces')
+    if count is None:
+        sys.exit('cannot read the workspace settings (is MATE / Marco installed?)')
+    return int(count)
+
+
+def cli_ws_count(a):
+    """workspaces add | remove | count N"""
+    count = ws_count_cli()
+    if a[0] == 'add':
+        n = count + 1
+    elif a[0] in ('remove', 'rm'):
+        n = count - 1
+    elif a[0] == 'count' and len(a) > 1 and a[1].isdigit():
+        n = int(a[1])
+    else:
+        sys.exit('usage: ghibli-dock workspaces [add | remove | count N]')
+    if not 1 <= n <= WS_NAME_MAX:
+        sys.exit(f'there can be 1 to {WS_NAME_MAX} workspaces (there are {count})')
+    if gsettings('set', 'org.mate.Marco.general', 'num-workspaces', str(n)) is None:
+        sys.exit('could not change the number of workspaces')
+    for k in range(n + 1, count + 1):       # removed ones lose their names: a new one starts fresh
+        gsettings('set', WS_SCHEMA, f'name-{k}', "''")
+    print(f'{n} workspaces' + ('' if n >= count else
+                               '  (windows on the removed ones move to the remaining workspaces)'))
+
+
 def cli_rename(a):
     if not a or not a[0].isdigit():
         sys.exit('usage: ghibli-dock rename N [NAME]   (no NAME = back to the default)')
@@ -214,11 +462,11 @@ def display_num():
     return re.sub(r'\W', '_', d.rpartition(':')[2].split('.')[0]) or '0'
 
 
-def runtime_path(name):
+def runtime_path(name, ext='lock'):
     r = os.environ.get('XDG_RUNTIME_DIR', '')
     if r and os.path.isdir(r) and os.access(r, os.W_OK):
-        return os.path.join(r, '%s-d%s.lock' % (name, display_num()))
-    return '/tmp/%s-%d-d%s.lock' % (name, os.getuid(), display_num())
+        return os.path.join(r, '%s-d%s.%s' % (name, display_num(), ext))
+    return '/tmp/%s-%d-d%s.%s' % (name, os.getuid(), display_num(), ext)
 
 
 def try_lock(name):
@@ -419,6 +667,8 @@ def run():
     PREVIEW_MS = 450        # hover this long over an icon before its window previews open
     PREVIEW_HIDE_MS = 300   # grace period to move the pointer between the icon and the previews
     THUMB_EVERY = 4.0       # refresh the focused window's preview from its snapshot at most this often
+    LAUNCH_GAP_MS = 150     # reopening a saved workspace: time between two launches
+    RESTORE_S = 30          # ...and how long a launched app has to show its window to be placed
     DEBUG = bool(os.environ.get('GHIBLI_DOCK_DEBUG'))
 
     def dbg(*a):
@@ -858,7 +1108,9 @@ def run():
             cells = d.ws_cells()
             if win is not None and 0 <= j < len(cells):
                 ws = cells[j][0]
-                if win.is_pinned() or not win.is_on_workspace(ws):
+                if ws is None:             # the "+" pill: a new workspace for this window
+                    d.add_workspace(lambda nw: d.move_win(win, nw))
+                elif win.is_pinned() or not win.is_on_workspace(ws):
                     d.move_win(win, ws)
 
         def end_drag(self):
@@ -948,6 +1200,8 @@ def run():
             self.ws_press = None
             self.ecache = {}           # key -> (info, pix) of unpinned apps not shown on this workspace
             self.rebuild_t = None
+            self.pending = []          # windows of a saved set we launched and still have to place
+            self.ws_then = []          # (callback, deadline) to run on the next workspace we add
             self.ws_font = Pango.FontDescription.from_string('Sans Bold 9')
             try:                       # workspace names, as Marco stores them
                 if not have_schema(WS_SCHEMA):
@@ -1013,7 +1267,7 @@ def run():
             self.scr.connect('active-window-changed', self.on_active)
             self.scr.connect('window-stacking-changed', lambda *_: self.keep_on_top())
             self.scr.connect('active-workspace-changed', self.on_workspace)
-            self.scr.connect('workspace-created', lambda s, ws: self.hook_ws(ws) or self.queue_rebuild())
+            self.scr.connect('workspace-created', self.on_ws_created)
             self.scr.connect('workspace-destroyed', lambda *_: self.queue_rebuild())
             for ws in self.scr.get_workspaces():
                 self.hook_ws(ws)
@@ -1025,6 +1279,13 @@ def run():
             mon = Gio.File.new_for_path(CONF).monitor_file(Gio.FileMonitorFlags.NONE, None)
             mon.connect('changed', self.on_conf_file)
             self.mon = mon
+            self.req_path = runtime_path('ghibli-dock', 'cmd')       # requests from the CLI
+            try:
+                os.unlink(self.req_path)                           # a stale one from before
+            except OSError:
+                pass
+            self.req_mon = Gio.File.new_for_path(self.req_path).monitor_file(Gio.FileMonitorFlags.NONE, None)
+            self.req_mon.connect('changed', self.on_request)
             GLib.timeout_add(SNAP_EVERY, self.periodic_snap)
             GLib.timeout_add_seconds(4, self.check_screen)
             Gdk.Screen.get_default().connect('size-changed', lambda *_: self.check_screen())
@@ -1069,6 +1330,7 @@ def run():
             win.connect('workspace-changed', lambda *_: self.queue_rebuild())
             if new:
                 self.settle[win.get_xid()] = time.monotonic() + SETTLE_S
+                self.claim_restored(win)
                 self.rebuild()
 
         def clear_icon_geometry(self, win):
@@ -1193,35 +1455,75 @@ def run():
                 sub.append(it)
             return sub
 
-        def ws_menu(self, ws, ev):
-            m = Gtk.Menu()
-            act = self.scr.get_active_workspace()
-            if ws != act:
-                it = Gtk.MenuItem(label=f'Switch to workspace {self.ws_title(ws)}')
-                it.connect('activate', lambda *_: self.activate_ws(ws))
-                m.append(it)
-                wins = self.ws_windows(ws)
-                if wins:
-                    it = Gtk.MenuItem(label='Move its windows here' if len(wins) > 1 else 'Move its window here')
-                    it.connect('activate', lambda *_: [self.move_win(w, act) for w in self.ws_windows(ws)])
-                    m.append(it)
-                m.append(Gtk.SeparatorMenuItem())
-            it = Gtk.MenuItem(label='Rename…')
-            it.connect('activate', lambda *_: self.rename_dialog(ws))
+        # ---------- menus and prompts
+        @staticmethod
+        def item(m, label, fn=None, submenu=None, sensitive=True):
+            it = Gtk.MenuItem(label=label)
+            if fn is not None:
+                it.connect('activate', lambda *_: fn())
+            if submenu is not None:
+                it.set_submenu(submenu)
+            it.set_sensitive(sensitive)
             m.append(it)
-            if self.ws_custom(ws):
-                it = Gtk.MenuItem(label=f'Reset name (back to {ws.get_number() + 1})')
-                it.connect('activate', lambda *_: self.set_ws_name(ws, ''))
-                m.append(it)
+            return it
+
+        def sets_submenu(self, sets, fn):
+            """One item per saved set (name and window count), calling fn(name)."""
+            sub = Gtk.Menu()
+            for name in sorted(sets, key=str.lower):
+                n = len(sets[name].get('windows', []))
+                self.item(sub, f'{name}   ({n})', lambda nm=name: fn(nm))
+            return sub
+
+        def popup(self, m, ev):
             m.show_all()
             m.attach_to_widget(self.area, None)
             m.popup_at_pointer(ev)
             self._menu = m
 
-        def rename_dialog(self, ws):
-            n = ws.get_number() + 1
-            dlg = Gtk.Dialog(title=f'Rename workspace {n}')
-            dlg.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Rename', Gtk.ResponseType.OK)
+        def ws_menu(self, ws, ev):
+            m = Gtk.Menu()
+            sets = load_sets()['sets']
+            wss = self.scr.get_workspaces()
+            if ws is None:                 # the "+" pill
+                self.item(m, 'New workspace', lambda: self.add_workspace(self.activate_ws))
+                if sets:
+                    self.item(m, 'New workspace from saved', submenu=self.sets_submenu(
+                        sets, lambda nm: self.add_workspace(lambda w: self.open_set(nm, w, True))))
+                self.popup(m, ev)
+                return
+            act = self.scr.get_active_workspace()
+            if ws != act:
+                self.item(m, f'Switch to workspace {self.ws_title(ws)}', lambda: self.activate_ws(ws))
+                wins = self.ws_windows(ws)
+                if wins:
+                    self.item(m, 'Move its windows here' if len(wins) > 1 else 'Move its window here',
+                              lambda: [self.move_win(w, act) for w in self.ws_windows(ws)])
+                m.append(Gtk.SeparatorMenuItem())
+            self.item(m, 'Rename…', lambda: self.rename_dialog(ws))
+            if self.ws_custom(ws):
+                self.item(m, f'Reset name (back to {ws.get_number() + 1})', lambda: self.set_ws_name(ws, ''))
+            m.append(Gtk.SeparatorMenuItem())
+            self.item(m, 'Save workspace as…', lambda: self.save_dialog(ws), sensitive=bool(self.savable(ws)))
+            if sets:
+                self.item(m, 'Open saved here', submenu=self.sets_submenu(
+                    sets, lambda nm: self.open_set(nm, ws, True)))
+                self.item(m, 'Delete saved', submenu=self.sets_submenu(sets, self.forget_dialog))
+            m.append(Gtk.SeparatorMenuItem())
+            if len(wss) < WS_NAME_MAX:
+                self.item(m, 'Add workspace', lambda: self.add_workspace(None))
+            if len(wss) > 1 and ws == wss[-1]:
+                n = len(self.ws_windows(ws))
+                self.item(m, f'Remove workspace {ws.get_number() + 1}' +
+                          (f'  (its window{"s" if n > 1 else ""} move{"" if n > 1 else "s"} to {ws.get_number()})'
+                           if n else ''), lambda: self.remove_workspace(ws))
+            self.popup(m, ev)
+
+        def prompt(self, title, label, initial, ok_label, on_ok, placeholder='', note=None):
+            """A small dialog asking for one line of text; on_ok(text) when confirmed.
+            note(text) -> a hint shown under the entry, updated as the user types."""
+            dlg = Gtk.Dialog(title=title)
+            dlg.add_buttons('Cancel', Gtk.ResponseType.CANCEL, ok_label, Gtk.ResponseType.OK)
             dlg.set_default_response(Gtk.ResponseType.OK)
             dlg.set_keep_above(True)
             dlg.set_position(Gtk.WindowPosition.MOUSE)
@@ -1230,28 +1532,318 @@ def run():
             box.set_spacing(8)
             for side in ('top', 'bottom', 'start', 'end'):
                 getattr(box, 'set_margin_' + side)(12)
-            lbl = Gtk.Label(label=f'Name for workspace {n} (leave empty for none):', xalign=0)
             ent = Gtk.Entry()
-            ent.set_text(self.ws_custom(ws))
-            ent.set_placeholder_text('e.g. Research, Mail, Project X')
+            ent.set_text(initial)
+            ent.set_placeholder_text(placeholder)
             ent.set_activates_default(True)
             ent.set_width_chars(28)
-            box.add(lbl)
+            box.add(Gtk.Label(label=label, xalign=0))
             box.add(ent)
+            if note is not None:
+                hint = Gtk.Label(xalign=0)
+                hint.get_style_context().add_class('dim-label')
+                box.add(hint)
+
+                def update(*_):
+                    hint.set_text(note(ent.get_text()) or '')
+                ent.connect('changed', update)
+                update()
 
             def done(d, resp):
                 if resp == Gtk.ResponseType.OK:
-                    self.set_ws_name(ws, ent.get_text())
+                    on_ok(ent.get_text())
                 d.destroy()
             dlg.connect('response', done)
             dlg.show_all()
             dlg.present_with_time(self.server_time())
 
+        def rename_dialog(self, ws):
+            n = ws.get_number() + 1
+            self.prompt(f'Rename workspace {n}', f'Name for workspace {n} (leave empty for none):',
+                        self.ws_custom(ws), 'Rename', lambda t: self.set_ws_name(ws, t),
+                        'e.g. Research, Mail, Project X')
+
+        def save_dialog(self, ws):
+            n = ws.get_number() + 1
+
+            def note(t):
+                t = set_name(t)
+                sets = load_sets()['sets']
+                old = next((k for k in sets if k.lower() == t.lower()), None) if t else None
+                k = len(self.savable(ws))
+                what = f'{k} window' + ('s' if k != 1 else '')
+                if old is not None:
+                    return f'{what}; replaces the saved “{old}” ({len(sets[old].get("windows", []))})'
+                return what
+
+            def ok(t):
+                if set_name(t):
+                    _ok, msg = self.save_set(ws, t)
+                    notify('Saved workspace' if _ok else 'Could not save the workspace', msg)
+            self.prompt(f'Save workspace {n}', 'Save the apps on this workspace as:',
+                        self.ws_custom(ws) or f'Workspace {n}', 'Save', ok, 'e.g. Research', note)
+
+        def forget_dialog(self, name):
+            dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
+                                    text=f'Delete the saved workspace “{name}”?')
+            dlg.format_secondary_text('Its open windows are not affected.')
+            dlg.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Delete', Gtk.ResponseType.OK)
+            dlg.set_keep_above(True)
+            dlg.set_position(Gtk.WindowPosition.MOUSE)
+
+            def done(d, resp):
+                if resp == Gtk.ResponseType.OK:
+                    s = load_sets()
+                    if s['sets'].pop(name, None) is not None:
+                        save_sets(s)
+                d.destroy()
+            dlg.connect('response', done)
+            dlg.show_all()
+            dlg.present_with_time(self.server_time())
+
+        # ---------- adding / removing workspaces
+        def set_ws_count(self, n):
+            """Ask the WM for n workspaces (_NET_NUMBER_OF_DESKTOPS); Marco saves it in its settings."""
+            n = max(1, min(WS_NAME_MAX, n))
+            dbg('workspace count ->', n)
+            self.scr.change_workspace_count(n)
+
+        def add_workspace(self, then=None):
+            """Add a workspace after the last one; then(ws) once the WM has created it."""
+            n = len(self.scr.get_workspaces())
+            if n >= WS_NAME_MAX:
+                return
+            if then is not None:
+                self.ws_then.append((then, time.monotonic() + 5))
+            self.set_ws_count(n + 1)
+
+        def on_ws_created(self, scr, ws):
+            self.hook_ws(ws)
+            self.queue_rebuild()
+            now = time.monotonic()
+            self.ws_then = [t for t in self.ws_then if t[1] > now]
+            if self.ws_then:
+                fn = self.ws_then.pop(0)[0]
+                GLib.idle_add(lambda: fn(ws) and False)
+
+        def remove_workspace(self, ws):
+            """Remove the last workspace; its windows go to the one before it."""
+            wss = self.scr.get_workspaces()
+            if len(wss) < 2 or ws != wss[-1]:
+                return
+            prev = wss[-2]
+            if self.scr.get_active_workspace() == ws:
+                self.activate_ws(prev)
+            for w in self.ws_windows(ws):
+                self.move_win(w, prev)
+            if self.ws_custom(ws):         # a workspace added later starts without a name
+                self.set_ws_name(ws, '')
+            GLib.timeout_add(150, lambda: self.set_ws_count(len(wss) - 1) and False)
+
+        # ---------- saved workspaces
+        def app_info(self, key):
+            if not key or key.startswith('wm:'):
+                return None
+            try:
+                return (Gio.DesktopAppInfo.new_from_filename(key) if os.path.isabs(key)
+                        else Gio.DesktopAppInfo.new(key))
+            except TypeError:
+                return None
+
+        def savable(self, ws):
+            """The windows a save of ws would keep, bottom to top (dialogs aren't relaunchable)."""
+            return [w for w in self.scr.get_windows_stacked()
+                    if w.get_xid() in self.wkey and not w.is_pinned() and w.get_workspace() == ws
+                    and w.get_window_type() == Wnck.WindowType.NORMAL]
+
+        def win_context(self, win, key):
+            """Where a terminal / file manager window is, so it can reopen there."""
+            info = self.app_info(key)
+            exe = os.path.basename(info.get_executable() or '') if info else ''
+            if exe in TERMINALS:
+                d = term_dir(win.get_name() or '', win.get_pid(), exe)
+                return {'cwd': d} if d else {}
+            if exe in FILE_MANAGERS:
+                d = folder_from_title(win.get_name() or '')
+                return {'uri': Gio.File.new_for_path(d).get_uri()} if d else {}
+            return {}
+
+        def save_set(self, ws, name):
+            name = set_name(name)
+            if not name:
+                return False, 'the name is empty'
+            out, skipped = [], []
+            for w in self.savable(ws):
+                key = self.wkey[w.get_xid()]
+                if self.app_info(key) is None:
+                    skipped.append(w.get_class_group_name() or w.get_name() or 'window')
+                    continue
+                x, y, ww, hh = w.get_geometry()
+                mv, mh = w.is_maximized_vertically(), w.is_maximized_horizontally()
+                d = {'app': key, 'x': x, 'y': y, 'w': ww, 'h': hh,
+                     'max': 'both' if mv and mh else 'vert' if mv else 'horz' if mh else 'none',
+                     'min': w.is_minimized()}
+                d.update(self.win_context(w, key))
+                out.append(d)
+            title = self.ws_title(ws)
+            if not out:
+                return False, (f'workspace {title} has no windows to save' if not skipped else
+                               'none of its windows can be reopened: ' + ', '.join(sorted(set(skipped))))
+            s = load_sets()
+            for k in [k for k in s['sets'] if k.lower() == name.lower()]:
+                del s['sets'][k]
+            s['sets'][name] = {'saved': time.strftime('%Y-%m-%dT%H:%M:%S'), 'screen': list(self.size),
+                               'windows': out}
+            save_sets(s)
+            dbg('saved set', name, out)
+            return True, (f'saved workspace {title} as “{name}”: {len(out)} window' + ('s' if len(out) != 1 else '') +
+                          ('\nnot saved (no app to reopen them with): ' + ', '.join(sorted(set(skipped)))
+                           if skipped else ''))
+
+        def open_set(self, name, ws, quiet=False):
+            """Reopen a saved set's windows on ws (and go there). Always opens new windows."""
+            s = load_sets()['sets'].get(name)
+            if s is None or ws is None:
+                return False, f'no saved workspace “{name}”'
+            if not self.ws_custom(ws):
+                self.set_ws_name(ws, name)
+            self.activate_ws(ws)
+            n, skipped = 0, []
+            for w in s.get('windows', []):
+                info = self.app_info(w.get('app', ''))
+                if info is None:
+                    skipped.append(app_name(entry_path(w.get('app', ''))) or w.get('app', '?'))
+                    continue
+                # one at a time, so single-instance apps (terminal, browser) open them in order
+                GLib.timeout_add(LAUNCH_GAP_MS * n, self.launch_saved, info, w, ws, s.get('screen'))
+                n += 1
+            msg = (f'opening “{name}” on workspace {self.ws_title(ws)}: {n} window' + ('s' if n != 1 else '') +
+                   ('\nnot installed any more: ' + ', '.join(sorted(set(skipped))) if skipped else ''))
+            dbg(msg)
+            if skipped and quiet:
+                notify(f'Opening “{name}”', msg)
+            return n > 0, msg
+
+        def launch_saved(self, info, w, ws, screen):
+            exe = info.get_executable() or ''
+            uris, run = [], info
+            cwd, uri = w.get('cwd'), w.get('uri')
+            if cwd and os.path.basename(exe) in TERMINALS and os.path.isdir(cwd):
+                cmd = '%s --working-directory=%s' % (GLib.shell_quote(exe), GLib.shell_quote(cwd))
+                try:
+                    run = Gio.AppInfo.create_from_commandline(
+                        cmd.replace('%', '%%'), info.get_name(), Gio.AppInfoCreateFlags.SUPPORTS_STARTUP_NOTIFICATION)
+                except GLib.Error as err:
+                    print('cannot open the terminal in', cwd, err, file=sys.stderr)
+            elif uri and os.path.basename(exe) in FILE_MANAGERS:
+                p = Gio.File.new_for_uri(uri).get_path()
+                if p and os.path.isdir(p):
+                    uris = [uri]
+            self.pending.append({'key': w['app'], 'ws': ws.get_number(), 'w': w, 'screen': screen,
+                                 'until': time.monotonic() + RESTORE_S})
+            if self.launch_info(run, self.server_time(), ws, uris):
+                e = next((x for x in self.entries if x.key == w['app']), None)
+                if e is not None:
+                    e.launch_until = time.monotonic() + 10
+                    GLib.timeout_add(50, self.pulse)
+            return False
+
+        def claim_restored(self, win):
+            """A new window: is it one of a saved set we are reopening? Then put it in its place."""
+            now = time.monotonic()
+            self.pending = [p for p in self.pending if p['until'] > now]
+            if not self.pending or win.get_window_type() != Wnck.WindowType.NORMAL:
+                return
+            key = self.wkey.get(win.get_xid())
+            p = next((p for p in self.pending if p['key'] == key), None)
+            if p is not None:
+                self.pending.remove(p)
+                dbg('restoring', win.get_xid(), key)
+                GLib.timeout_add(400, self.place_restored, win, p, 0)
+
+        def fit(self, w, screen):
+            """Saved frame geometry, scaled to a different screen size and kept on screen."""
+            W, H = self.size
+            sw, sh = (screen or (W, H))[:2]
+            fx, fy = (W / sw if sw else 1), (H / sh if sh else 1)
+            ww = min(W, max(160, round(w.get('w', 800) * fx)))
+            hh = min(H, max(100, round(w.get('h', 600) * fy)))
+            x = min(max(0, round(w.get('x', 0) * fx)), W - ww)
+            y = min(max(0, round(w.get('y', 0) * fy)), H - hh)
+            return x, y, ww, hh
+
+        def place_restored(self, win, p, step):
+            if win.get_xid() not in self.wkey:          # closed meanwhile
+                return False
+            w, mx = p['w'], p['w'].get('max', 'none')
+            mask = (Wnck.WindowMoveResizeMask.X | Wnck.WindowMoveResizeMask.Y |
+                    Wnck.WindowMoveResizeMask.WIDTH | Wnck.WindowMoveResizeMask.HEIGHT)
+            if step == 0:
+                ws = self.scr.get_workspace(p['ws'])
+                if ws is not None and not win.is_pinned() and win.get_workspace() != ws:
+                    self.move_win(win, ws)              # single-instance apps ignore the launch hint
+                if mx != 'both':
+                    if win.is_maximized_vertically() or win.is_maximized_horizontally():
+                        win.unmaximize()
+                    p['want'] = self.fit(w, p['screen'])
+                    win.set_geometry(Wnck.WindowGravity.NORTHWEST, mask, *p['want'])
+                GLib.timeout_add(350, self.place_restored, win, p, 1)
+            elif step == 1:
+                want = p.get('want')
+                if want:                   # the WM may count the frame differently: correct once
+                    got = win.get_geometry()
+                    d = [a - b for a, b in zip(want, got)]
+                    if any(abs(v) > 2 for v in d):
+                        dbg('restore correction', win.get_xid(), d)
+                        win.set_geometry(Wnck.WindowGravity.NORTHWEST, mask, *[a + b for a, b in zip(want, d)])
+                GLib.timeout_add(200, self.place_restored, win, p, 2)
+            else:
+                if mx == 'both':
+                    win.maximize()
+                elif mx == 'vert':
+                    win.maximize_vertically()
+                elif mx == 'horz':
+                    win.maximize_horizontally()
+                if w.get('min'):
+                    self.minimize(win)
+            return False
+
+        def on_request(self, mon, f, other, event):
+            """`ghibli-dock save / open` from a shell: do it and write the answer back."""
+            if event not in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED):
+                return
+            try:
+                with open(self.req_path) as fh:
+                    req = json.load(fh)
+                os.unlink(self.req_path)
+            except (OSError, ValueError):
+                return
+            ok, msg = False, 'unknown request'
+            try:
+                n = req.get('ws')
+                ws = self.scr.get_active_workspace() if n is None else self.scr.get_workspace(int(n) - 1)
+                if ws is None:
+                    msg = f'there is no workspace {n} (there are {len(self.scr.get_workspaces())})'
+                elif req.get('cmd') == 'save':
+                    ok, msg = self.save_set(ws, req.get('name', ''))
+                elif req.get('cmd') == 'open':
+                    ok, msg = self.open_set(req.get('name', ''), ws)
+            except Exception as ex:
+                msg = f'failed: {ex}'
+            dbg('request', req, '->', ok, msg)
+            reply = runtime_path('ghibli-dock', 'reply')
+            try:
+                with open(reply + '.tmp', 'w') as fh:
+                    json.dump({'id': req.get('id'), 'ok': ok, 'msg': msg}, fh)
+                os.replace(reply + '.tmp', reply)
+            except OSError as ex:
+                print('cannot answer the request:', ex, file=sys.stderr)
+
         def refresh_ws(self):
             """Labels and widths of the switcher pills. Widths depend on names only, so switching
             workspaces never resizes (or moves) the dock."""
             wss = self.scr.get_workspaces()
-            if self.conf.get('switcher', True) is False or len(wss) < 2:
+            if self.conf.get('switcher', True) is False or not wss:
                 self.wsl = []
                 return
             out = []
@@ -1263,6 +1855,8 @@ def run():
                 lay = self.area.create_pango_layout(label)
                 lay.set_font_description(self.ws_font)
                 out.append((ws, label, max(WS_H + 2, lay.get_pixel_size()[0] + 16)))
+            if len(wss) < WS_NAME_MAX:
+                out.append((None, '+', WS_H + 2))      # None = the "add a workspace" pill
             self.wsl = out
 
         def rebuild(self):
@@ -1271,12 +1865,7 @@ def run():
             for k in self.conf['pinned']:
                 e = old.get(k)
                 if e is None or not e.pinned:
-                    info = None
-                    try:
-                        info = (Gio.DesktopAppInfo.new_from_filename(k) if os.path.isabs(k)
-                                else Gio.DesktopAppInfo.new(k))
-                    except TypeError:
-                        info = None
+                    info = self.app_info(k)
                     if info is None:
                         continue
                     e = Entry(k, info, True)
@@ -1566,14 +2155,25 @@ def run():
             act = self.scr.get_active_workspace()
             y = (self.h - WS_H) // 2 - 2
             for j, (ws, label, x, w) in enumerate(cells):
-                on = ws == act
+                on = ws is not None and ws == act
                 self.rounded(cr, x + 0.5, y + 0.5, w - 1, WS_H - 1, WS_H / 2 - 1)
-                if on:
+                if ws is None:                # "+": just an outline until hovered or dropped on
+                    cr.set_source_rgba(*SNOW, 0.24 if j == self.ws_hover else 0.0)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(*(TEAL if j == self.ws_drop else SNOW), 1.0 if j == self.ws_drop else 0.3)
+                    cr.set_line_width(2 if j == self.ws_drop else 1)
+                    cr.stroke()
+                elif on:
                     cr.set_source_rgba(*TEAL, 0.92)
                 else:
                     cr.set_source_rgba(*SNOW, 0.24 if j == self.ws_hover else 0.09)
-                cr.fill_preserve() if j == self.ws_drop else cr.fill()
-                if j == self.ws_drop:         # a dragged thumbnail would land here
+                if ws is None:
+                    pass
+                elif j == self.ws_drop:
+                    cr.fill_preserve()
+                else:
+                    cr.fill()
+                if ws is not None and j == self.ws_drop:     # a dragged thumbnail would land here
                     cr.set_source_rgba(*TEAL, 1.0)
                     cr.set_line_width(2)
                     cr.stroke()
@@ -1584,7 +2184,7 @@ def run():
                 cr.move_to(x + (w - tw) / 2, y + (WS_H - th) / 2)
                 cr.set_source_rgba(*(NIGHT if on else SNOW), 1.0 if on else 0.85)
                 PangoCairo.show_layout(cr, lay)
-                if self.ws_count.get(ws.get_number()):   # something is open there
+                if ws is not None and self.ws_count.get(ws.get_number()):   # something is open there
                     cr.arc(x + w / 2, self.h - 4.5, 1.8, 0, 2 * math.pi)
                     cr.set_source_rgba(*(TEAL if on else SNOW), 0.85)
                     cr.fill()
@@ -1812,7 +2412,11 @@ def run():
             dbg('release', ev.button, ev.x, 'press', press, 'drag', self.drag)
             if ev.button == 1 and wp is not None and not self.drag:
                 if self.ws_at(ev.x) == wp:
-                    self.activate_ws(self.ws_cells()[wp][0])
+                    ws = self.ws_cells()[wp][0]
+                    if ws is None:
+                        self.add_workspace(self.activate_ws)
+                    else:
+                        self.activate_ws(ws)
                 return True
             if self.drag:
                 self.drag = False
@@ -1858,10 +2462,15 @@ def run():
             j = self.ws_at(x) if i < 0 else -1
             if j >= 0:
                 ws = self.ws_cells()[j][0]
+                if ws is None:
+                    tip.set_text('New workspace\nclick: add one  ·  right click: add one from a saved workspace'
+                                 '  ·  drop a preview here to move it to a new workspace')
+                    return True
                 n = self.ws_count.get(ws.get_number(), 0)
                 tip.set_text(f'Workspace {self.ws_title(ws)}' +
                              (f'  ·  {n} window' + ('s' if n != 1 else '') if n else '  ·  empty') +
-                             '\nclick: switch  ·  right click: rename  ·  drop a preview here to move it')
+                             '\nclick: switch  ·  right click: rename, save, open a saved one'
+                             '  ·  drop a preview here to move it')
                 return True
             if i < 0:
                 return False
@@ -1896,26 +2505,31 @@ def run():
         def launch(self, e, ts):
             if not e.info:
                 return
+            if self.launch_info(e.info, ts):
+                e.launch_until = time.monotonic() + 10
+                GLib.timeout_add(50, self.pulse)
+
+        def launch_info(self, info, ts, ws=None, uris=()):
+            """Start an app on ws (default: this workspace, even if the user switches meanwhile)."""
             ctx = Gdk.Display.get_default().get_app_launch_context()
             ctx.set_timestamp(ts)
-            ws = self.scr.get_active_workspace()
-            if ws is not None:             # open on this workspace even if the user switches meanwhile
+            ws = ws or self.scr.get_active_workspace()
+            if ws is not None:
                 ctx.set_desktop(ws.get_number())
             try:
-                if e.info.get_boolean('DBusActivatable'):
-                    e.info.launch([], ctx)          # started by D-Bus, inherits nothing from us
+                if info.get_boolean('DBusActivatable'):
+                    info.launch(list(uris), ctx)    # started by D-Bus, inherits nothing from us
                 else:                               # don't hand the app our log pipe as its stdout
                     null = os.open(os.devnull, os.O_RDWR)
                     try:
-                        e.info.launch_uris_as_manager_with_fds(
-                            [], ctx, GLib.SpawnFlags.SEARCH_PATH, None, None, None, None, null, null, null)
+                        info.launch_uris_as_manager_with_fds(
+                            list(uris), ctx, GLib.SpawnFlags.SEARCH_PATH, None, None, None, None, null, null, null)
                     finally:
                         os.close(null)
             except GLib.Error as err:
                 print('launch failed:', err, file=sys.stderr)
-                return
-            e.launch_until = time.monotonic() + 10
-            GLib.timeout_add(50, self.pulse)
+                return False
+            return True
 
         def pulse(self):
             self.area.queue_draw()
@@ -2215,8 +2829,16 @@ def main():
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif cmd == 'list':
         cli_list()
+    elif cmd in ('workspaces', 'ws') and len(a) > 1:
+        cli_ws_count(a[1:])
     elif cmd in ('workspaces', 'ws'):
         cli_workspaces()
+    elif cmd == 'saved':
+        cli_saved()
+    elif cmd in ('save', 'open'):
+        cli_set(cmd, a[1:])
+    elif cmd == 'forget' and len(a) > 1:
+        cli_forget(' '.join(a[1:]))
     elif cmd == 'rename':
         cli_rename(a[1:])
     elif cmd == 'add' and len(a) > 1:
